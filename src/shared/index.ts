@@ -46,6 +46,7 @@ export {
   yearPath,
 } from "./site.ts";
 export type {
+  AcmeCertificateResponse,
   ApiError,
   AuthMeResponse,
   AuthUser,

@@ -1,25 +1,26 @@
 /**
- * Cloudflare Worker Hono application providing the blog JSON API, GitHub App comment OAuth flow, RSS 2.0 feed, ACME HTTP-01 challenge responder, and metadata-injected SPA HTML shell routing.
+ * Cloudflare Worker Hono application providing the blog JSON API, GitHub App comment OAuth flow, RSS 2.0 feed, authenticated ACME v2 DNS-01 certificate issuance endpoint, and metadata-injected SPA HTML shell routing.
  *
  * # Routing & Priority Invariants
  * - Strictly zero domain redirects (never redirects `www.eaimty.com` or any other host) and strictly zero trailing-slash normalization redirects.
  * - Routes execute in deterministic priority order:
- *   1. `GET /.well-known/acme-challenge/:token`
- *   2. `GET /rss.xml`
- *   3. `GET /api/pages`, `GET /api/pages/:slug`
- *   4. `GET /api/posts`, `GET /api/posts/:year`, `GET /api/posts/:year/:slug`
- *   5. `GET /api/comments/auth/login`, `GET /api/comments/auth/callback`, `GET /api/comments/auth/me`, `POST /api/comments/auth/logout`
- *   6. `GET /api/comments/:issueNumber`, `POST /api/comments/:issueNumber`
+ *   1. `GET /rss.xml`
+ *   2. `GET /api/pages`, `GET /api/pages/:slug`
+ *   3. `GET /api/posts`, `GET /api/posts/:year`, `GET /api/posts/:year/:slug`
+ *   4. `GET /api/comments/auth/login`, `GET /api/comments/auth/callback`, `GET /api/comments/auth/me`, `POST /api/comments/auth/logout`
+ *   5. `GET /api/comments/:issueNumber`, `POST /api/comments/:issueNumber`
+ *   6. `POST /api/acme`
  *   7. `ALL /api` and `ALL /api/*` (JSON 404 catch-all)
  *   8. `GET /`, `GET /:year/:slug`, `GET /:segment`, `ALL *` (HTML shell with real HTTP 200/404 status and route-specific SEO/OpenGraph metadata)
  * - Every route is chained on a single Hono builder so `hc<AppType>` infers every `/api/*` endpoint's path, method, params, query, request JSON, and response JSON without casts.
  *
  * # Trust Boundaries
- * - Validated at external HTTP/GitHub boundaries: route parameters (`isValidYear`, `isValidSlug`, `isValidPageSlug`, `parsePositiveInteger`), `GET /api/comments/auth/login` query (`return_to` via `isSafeRelativeReturnPath`), `POST /api/comments/:issueNumber` JSON body (`CreateCommentRequestSchema`), pre-AEAD cookies (`session.ts`), external GitHub API wire responses, and human-edited GitHub Issue frontmatter (`github.ts`).
- * - Trusted internally without runtime re-validation: operator-configured `Cloudflare.Env` bindings (typed at compile time; only `SESSION_SECRET` minimum length is enforced lazily in `session.ts` and `GITHUB_REPO` is split lazily in `github.ts`), self-written `caches.default` entries under `CACHE_KEY_ORIGIN`, and post-AEAD authenticated cookie payloads.
+ * - Validated at external HTTP/upstream boundaries: route parameters (`isValidYear`, `isValidSlug`, `isValidPageSlug`, `parsePositiveInteger`), `GET /api/comments/auth/login` query (`return_to` via `isSafeRelativeReturnPath`), `POST /api/comments/:issueNumber` JSON body (`CreateCommentRequestSchema`), `POST /api/acme` `Authorization: Bearer` header and repeated `domain` query parameters (`verifyAcmeBearerAuth`, `parseAcmeDomainsQuery`), pre-AEAD cookies (`session.ts`), external GitHub API wire responses and human-edited GitHub Issue frontmatter (`github.ts`), and external ACME CA / Cloudflare DNS API wire responses (`acme.ts`).
+ * - Trusted internally without runtime re-validation: operator-configured `Cloudflare.Env` bindings (typed at compile time; feature-specific invariants are enforced lazily so unrelated routes stay isolated — `SESSION_SECRET` minimum length in `session.ts`, `GITHUB_REPO` splitting in `github.ts`, and `ACME_API_TOKEN`, `ACME_DIRECTORY_URL`, `ACME_ACCOUNT_PRIVATE_KEY`, `CLOUDFLARE_ZONE_ID`, `CLOUDFLARE_DNS_API_TOKEN` in `acme.ts`), self-written `caches.default` entries under `CACHE_KEY_ORIGIN`, and post-AEAD authenticated cookie payloads.
  *
  * # Caching & Auth Invariants
  * - `posts`, `pages`, and `rss.xml` use independent SWR edge caches (300s TTL, 3600s stale window); when `rss.xml` refreshes, it fetches fresh posts directly from GitHub via `refreshJsonWithSwr` (coalesced on `postsCacheKey` and updating the posts cache) so stale posts are never re-stamped as fresh XML. Per-issue comments use a strict 60s edge cache TTL invalidated immediately upon `POST /api/comments/:issueNumber`.
+ * - `POST /api/acme` authenticates callers with constant-time Bearer token verification (`verifyAcmeBearerAuth`) before query parsing, always sets `Cache-Control: no-store` on every response path, and is never cached.
  * - OAuth login fixes `redirect_uri` to `https://eaimty.com/api/comments/auth/callback`, omits `scope`, validates `return_to` once via `isSafeRelativeReturnPath`, and binds state in an AES-256-GCM encrypted `comment_oauth_state` cookie.
  * - OAuth callback always clears `comment_oauth_state`, verifies `state` in constant time, exchanges the code, and sets an encrypted `comment_session` cookie with `Cache-Control: no-store`.
  * - Unhandled errors log structured JSON (`event`, `path`, `errorName`, `message`) without leaking secrets, returning 500 JSON for `/api/*` and 500 `text/plain` for non-API requests.
@@ -30,6 +31,7 @@ import { HTTPException } from "hono/http-exception";
 import { validator } from "hono/validator";
 import * as valibot from "valibot";
 import {
+  type AcmeCertificateResponse,
   type ApiError,
   type AuthMeResponse,
   type CommentItem,
@@ -45,6 +47,12 @@ import {
   parsePositiveInteger,
   SITE_ORIGIN,
 } from "../shared/index.ts";
+import {
+  AcmeUpstreamError,
+  issueAcmeCertificate,
+  parseAcmeDomainsQuery,
+  verifyAcmeBearerAuth,
+} from "./acme.ts";
 import {
   COMMENTS_CACHE_TTL_SECONDS,
   CONTENT_CACHE_STALE_WINDOW_SECONDS,
@@ -116,6 +124,7 @@ export interface WorkerDependencies {
   readonly fetchFn: FetchFn;
   readonly now: () => number;
   readonly inFlight: Map<string, Promise<unknown>>;
+  readonly sleep: (ms: number) => Promise<void>;
 }
 
 interface AuthenticatedCommentPostContext {
@@ -129,6 +138,7 @@ function resolveDependencies(overrides?: Partial<WorkerDependencies>): WorkerDep
     fetchFn: overrides?.fetchFn ?? ((input, init) => globalThis.fetch(input, init)),
     now: overrides?.now ?? Date.now,
     inFlight: overrides?.inFlight ?? new Map<string, Promise<unknown>>(),
+    sleep: overrides?.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms))),
   };
 }
 
@@ -286,26 +296,7 @@ export function createWorkerApp(dependencies?: Partial<WorkerDependencies>) {
           "Cache-Control": "no-store",
         });
       })
-      // 1. ACME HTTP-01 challenge
-      .get("/.well-known/acme-challenge/:token", (ctx) => {
-        const token = ctx.req.param("token");
-
-        if (
-          ctx.env.ACME_CHALLENGE_FILENAME.length > 0 &&
-          isConstantTimeEqual(token, ctx.env.ACME_CHALLENGE_FILENAME)
-        ) {
-          return ctx.text(ctx.env.ACME_CHALLENGE_CONTENT, 200, {
-            "Content-Type": "text/plain; charset=utf-8",
-            "Cache-Control": "no-store",
-          });
-        }
-
-        return ctx.text("Not found", 404, {
-          "Content-Type": "text/plain; charset=utf-8",
-          "Cache-Control": "no-store",
-        });
-      })
-      // 2. RSS 2.0 feed
+      // 1. RSS 2.0 feed
       .get("/rss.xml", async (ctx) => {
         const waitUntil = getWaitUntil(ctx);
         const xml = await readOrFetchTextWithSwr({
@@ -328,14 +319,14 @@ export function createWorkerApp(dependencies?: Partial<WorkerDependencies>) {
           "Cache-Control": `public, max-age=${CONTENT_CACHE_TTL_SECONDS}`,
         });
       })
-      // 3. Pages list API
+      // 2. Pages list API
       .get("/api/pages", async (ctx) => {
         const pages = await loadPages(ctx.env, getWaitUntil(ctx));
         const summaries: PageSummary[] = pages.map(toPageSummary);
         ctx.header("Cache-Control", "no-cache");
         return ctx.json(summaries, 200);
       })
-      // 4. Single page API
+      // 3. Single page API
       .get("/api/pages/:slug", async (ctx) => {
         const slug = ctx.req.param("slug");
         if (!isValidPageSlug(slug)) {
@@ -351,14 +342,14 @@ export function createWorkerApp(dependencies?: Partial<WorkerDependencies>) {
         ctx.header("Cache-Control", "no-cache");
         return ctx.json(toPageDetail(page), 200);
       })
-      // 5. Posts list API
+      // 4. Posts list API
       .get("/api/posts", async (ctx) => {
         const posts = await loadPosts(ctx.env, getWaitUntil(ctx));
         const summaries: PostSummary[] = posts.map(toPostSummary);
         ctx.header("Cache-Control", "no-cache");
         return ctx.json(summaries, 200);
       })
-      // 6. Year archive posts API
+      // 5. Year archive posts API
       .get("/api/posts/:year", async (ctx) => {
         const year = ctx.req.param("year");
         if (!isValidYear(year)) {
@@ -375,7 +366,7 @@ export function createWorkerApp(dependencies?: Partial<WorkerDependencies>) {
         ctx.header("Cache-Control", "no-cache");
         return ctx.json(summaries, 200);
       })
-      // 7. Single post detail API
+      // 6. Single post detail API
       .get("/api/posts/:year/:slug", async (ctx) => {
         const year = ctx.req.param("year");
         const slug = ctx.req.param("slug");
@@ -392,7 +383,7 @@ export function createWorkerApp(dependencies?: Partial<WorkerDependencies>) {
         ctx.header("Cache-Control", "no-cache");
         return ctx.json(toPostDetail(post), 200);
       })
-      // 8. Comment OAuth login redirect
+      // 7. Comment OAuth login redirect
       .get(
         "/api/comments/auth/login",
         validator("query", (value, ctx) => {
@@ -431,7 +422,7 @@ export function createWorkerApp(dependencies?: Partial<WorkerDependencies>) {
           return ctx.redirect(authorizeUrl.toString(), 302);
         },
       )
-      // 9. Comment OAuth callback
+      // 8. Comment OAuth callback
       .get("/api/comments/auth/callback", async (ctx) => {
         ctx.header("Cache-Control", "no-store");
         ctx.header("Set-Cookie", buildClearCookieHeader(OAUTH_STATE_COOKIE_NAME), { append: true });
@@ -500,7 +491,7 @@ export function createWorkerApp(dependencies?: Partial<WorkerDependencies>) {
         );
         return ctx.redirect(statePayload.returnTo, 302);
       })
-      // 10. Current authenticated comment user
+      // 9. Current authenticated comment user
       .get("/api/comments/auth/me", async (ctx) => {
         ctx.header("Cache-Control", "no-store");
 
@@ -537,13 +528,13 @@ export function createWorkerApp(dependencies?: Partial<WorkerDependencies>) {
 
         return ctx.json({ error: "Failed to verify GitHub session" } satisfies ApiError, 502);
       })
-      // 11. Comment logout
+      // 10. Comment logout
       .post("/api/comments/auth/logout", (ctx) => {
         ctx.header("Cache-Control", "no-store");
         ctx.header("Set-Cookie", buildClearCookieHeader(SESSION_COOKIE_NAME), { append: true });
         return ctx.body(null, 204);
       })
-      // 12. Issue comments list API (legacy + GitHub merged)
+      // 11. Issue comments list API (legacy + GitHub merged)
       .get("/api/comments/:issueNumber", async (ctx) => {
         const issueNumber = parsePositiveInteger(ctx.req.param("issueNumber"));
         if (issueNumber === null) {
@@ -575,7 +566,7 @@ export function createWorkerApp(dependencies?: Partial<WorkerDependencies>) {
         ctx.header("Cache-Control", "no-cache");
         return ctx.json(comments, 200);
       })
-      // 13. Create comment API
+      // 12. Create comment API
       .post(
         "/api/comments/:issueNumber",
         async (ctx, next) => {
@@ -669,6 +660,38 @@ export function createWorkerApp(dependencies?: Partial<WorkerDependencies>) {
           return ctx.json(createdComment, 201);
         },
       )
+      // 13. ACME v2 DNS-01 certificate issuance API
+      .post("/api/acme", async (ctx) => {
+        ctx.header("Cache-Control", "no-store");
+
+        if (!verifyAcmeBearerAuth(ctx.req.header("Authorization"), ctx.env.ACME_API_TOKEN)) {
+          ctx.header("WWW-Authenticate", "Bearer");
+          return ctx.json({ error: "Unauthorized" } satisfies ApiError, 401);
+        }
+
+        const parsedDomains = parseAcmeDomainsQuery(new URL(ctx.req.url));
+        if (!parsedDomains.ok) {
+          return ctx.json({ error: parsedDomains.error } satisfies ApiError, 400);
+        }
+
+        try {
+          const certificateBundle = await issueAcmeCertificate(ctx.env, parsedDomains.domains, {
+            fetchFn: resolvedDependencies.fetchFn,
+            sleep: resolvedDependencies.sleep,
+          });
+          return ctx.json(certificateBundle satisfies AcmeCertificateResponse, 200);
+        } catch (error) {
+          if (error instanceof AcmeUpstreamError) {
+            logWorkerError("acme_issuance_failed", ctx.req.path, error);
+            const message =
+              error.service === "cloudflare_dns"
+                ? "Cloudflare DNS API error during ACME issuance"
+                : "ACME certificate issuance failed";
+            return ctx.json({ error: message } satisfies ApiError, 502);
+          }
+          throw error;
+        }
+      })
       // 14. API 404 catch-alls
       .all("/api", (ctx) => ctx.json({ error: "Not found" } satisfies ApiError, 404))
       .all("/api/*", (ctx) => ctx.json({ error: "Not found" } satisfies ApiError, 404))

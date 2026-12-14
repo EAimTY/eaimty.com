@@ -91,8 +91,8 @@ describe("sanitizeElementAttributes link rel policy", () => {
       "/api/posts",
       `${SITE_ORIGIN}/api/comments/auth/login?return_to=%2Fabout`,
       "/.well-known",
-      "/.well-known/acme-challenge/test-token",
-      `${SITE_ORIGIN}/.well-known/acme-challenge/test-token`,
+      "/.well-known/security.txt",
+      `${SITE_ORIGIN}/.well-known/security.txt`,
       "/assets",
       "/assets/index-abc123.js",
     ];

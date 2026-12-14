@@ -14,7 +14,7 @@
  * # Cookie & Redirect Security Invariants
  * - All cookies are emitted with `HttpOnly; Secure; SameSite=Lax; Path=/`.
  * - `isSafeRelativeReturnPath` enforces a single leading `/`, forbids `//`, `\`, and ASCII control characters (`0x00`-`0x1f`, `0x7f`), and caps length at 2048 characters to prevent open redirects and header injection; callers validate `return_to` once at `GET /api/comments/auth/login`.
- * - `isConstantTimeEqual` compares UTF-8 byte arrays without short-circuiting so OAuth `state` and ACME challenge token checks avoid timing side channels.
+ * - `isConstantTimeEqual` compares UTF-8 byte arrays without short-circuiting so OAuth `state` and ACME API token checks avoid timing side channels.
  */
 
 export const SESSION_COOKIE_NAME = "comment_session";

@@ -19,8 +19,11 @@ export default defineConfig({
       GITHUB_APP_CLIENT_ID: bindings.secret(),
       GITHUB_APP_CLIENT_SECRET: bindings.secret(),
       SESSION_SECRET: bindings.secret(),
-      ACME_CHALLENGE_FILENAME: bindings.secret(),
-      ACME_CHALLENGE_CONTENT: bindings.secret(),
+      ACME_DIRECTORY_URL: bindings.text("https://acme-v02.api.letsencrypt.org/directory"),
+      ACME_API_TOKEN: bindings.secret(),
+      ACME_ACCOUNT_PRIVATE_KEY: bindings.secret(),
+      CLOUDFLARE_ZONE_ID: bindings.secret(),
+      CLOUDFLARE_DNS_API_TOKEN: bindings.secret(),
     },
   },
 });

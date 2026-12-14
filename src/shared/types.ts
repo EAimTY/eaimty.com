@@ -2,7 +2,7 @@
  * Pure compile-time first-party API DTO types shared between `src/worker/` and `src/web/`.
  *
  * # Contracts
- * - Defines the JSON payloads exchanged over Hono RPC (`hc<AppType>`) for pages, posts, comments, authentication state, and API errors.
+ * - Defines the JSON payloads exchanged over Hono RPC (`hc<AppType>`) for pages, posts, comments, authentication state, ACME certificate responses, and API errors.
  * - Uses strict `readonly` properties with explicit `T | null` nullable fields and discriminated unions (`AuthMeResponse`), never optional (`?`) properties.
  *
  * # Invariants
@@ -66,6 +66,12 @@ export type AuthUser = {
 export type AuthMeResponse =
   | { readonly authenticated: true; readonly user: AuthUser }
   | { readonly authenticated: false; readonly user: null };
+
+export type AcmeCertificateResponse = {
+  readonly domains: readonly string[];
+  readonly certificate: string;
+  readonly privateKey: string;
+};
 
 export type ApiError = {
   readonly error: string;

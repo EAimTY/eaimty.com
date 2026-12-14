@@ -1,13 +1,14 @@
 /**
- * End-to-end HTTP integration tests for the Cloudflare Worker Hono application (`createWorkerApp`), exercising routing priority, caching & invalidation, GitHub App OAuth flows, comment mutations, SEO/OpenGraph HTML shell rewriting, feature isolation, and strict non-redirect invariants.
+ * End-to-end HTTP integration tests for the Cloudflare Worker Hono application (`createWorkerApp`), exercising routing priority, caching & invalidation, GitHub App OAuth flows, comment mutations, ACME v2 DNS-01 certificate issuance, SEO/OpenGraph HTML shell rewriting, feature isolation, and strict non-redirect invariants.
  *
  * # Test Harness
- * - Runs completely in-process with `Cloudflare.Env` fixtures, an injectable in-memory `EdgeCacheStorage`, a stateful GitHub GraphQL/REST/OAuth stub `fetchFn`, a stub `ASSETS` `Fetcher`, and the shared test-only `HTMLRewriter` harness (`test-html-rewriter.ts`) installed via `beforeAll`/`afterAll` only when native `HTMLRewriter` is absent.
+ * - Runs completely in-process with `Cloudflare.Env` fixtures, an injectable in-memory `EdgeCacheStorage`, a stateful GitHub GraphQL/REST/OAuth plus ACME v2 / Cloudflare DNS stub `fetchFn`, a no-op `sleep` dependency, a stub `ASSETS` `Fetcher`, and the shared test-only `HTMLRewriter` harness (`test-html-rewriter.ts`) installed via `beforeAll`/`afterAll` only when native `HTMLRewriter` is absent.
  */
 
 import * as valibot from "valibot";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  type AcmeCertificateResponse,
   type ApiError,
   type AuthMeResponse,
   type CommentItem,
@@ -20,6 +21,7 @@ import {
   serializePageIssueBody,
   serializePostIssueBody,
 } from "../shared/index.ts";
+import { computeDns01TxtValue, encodeBase64Url, importAcmeAccountKey } from "./acme-crypto.ts";
 import { createWorkerApp } from "./app.ts";
 import {
   CACHED_AT_HEADER,
@@ -40,7 +42,33 @@ import { type InstalledHtmlRewriterHandle, installTestHtmlRewriter } from "./tes
 const TEST_SESSION_SECRET = "e2e-test-session-secret-0123456789abcdef";
 const TEST_CLIENT_ID = "Iv1.testClientId123";
 const TEST_CLIENT_SECRET = "test-client-secret-abcdef";
+const TEST_ACME_ORIGIN = "https://acme-v02.api.letsencrypt.org";
+const TEST_ACME_DIRECTORY_URL = "https://acme-v02.api.letsencrypt.org/directory";
+const TEST_ACME_NEW_NONCE_URL = `${TEST_ACME_ORIGIN}/acme/new-nonce`;
+const TEST_ACME_NEW_ACCOUNT_URL = `${TEST_ACME_ORIGIN}/acme/new-acct`;
+const TEST_ACME_ACCOUNT_URL = `${TEST_ACME_ORIGIN}/acme/acct/1`;
+const TEST_ACME_NEW_ORDER_URL = `${TEST_ACME_ORIGIN}/acme/new-order`;
+const TEST_ACME_ORDER_URL = `${TEST_ACME_ORIGIN}/acme/order/1`;
+const TEST_ACME_FINALIZE_URL = `${TEST_ACME_ORIGIN}/acme/finalize/1`;
+const TEST_ACME_CERTIFICATE_URL = `${TEST_ACME_ORIGIN}/acme/cert/1`;
+const TEST_ACME_API_TOKEN = "e2e-test-acme-api-token-0123456789abcdef";
+const TEST_CLOUDFLARE_ZONE_ID = "0123456789abcdef0123456789abcdef";
+const TEST_CLOUDFLARE_DNS_API_TOKEN = "cf-dns-secret-token-never-leak-0123456789";
 const BASE_TIME_MS = 1_750_000_000_000;
+
+const SAMPLE_CERT_CHAIN_PEM = [
+  "-----BEGIN CERTIFICATE-----",
+  "MIIBTESTLEAFDATA000000000000000000000000000000000000000000000000",
+  "-----END CERTIFICATE-----",
+  "",
+  "-----BEGIN CERTIFICATE-----",
+  "MIIBTESTINTERMEDIATEDATA0000000000000000000000000000000000000000",
+  "-----END CERTIFICATE-----",
+  "",
+].join("\n");
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 const INDEX_HTML_FIXTURE = `<!doctype html>
 <html lang="zh-CN">
@@ -57,9 +85,36 @@ const INDEX_HTML_FIXTURE = `<!doctype html>
 </html>`;
 
 let htmlRewriterHandle: InstalledHtmlRewriterHandle | null = null;
+let testAcmeAccountKeyPem = "";
 
-beforeAll(() => {
+async function generateTestP384AccountKeyPem(): Promise<string> {
+  const generated = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-384" }, true, [
+    "sign",
+    "verify",
+  ]);
+  if (!("privateKey" in generated)) {
+    throw new Error("Expected CryptoKeyPair from generateKey");
+  }
+  const pkcs8Buffer = await crypto.subtle.exportKey("pkcs8", generated.privateKey);
+  if (!(pkcs8Buffer instanceof ArrayBuffer)) {
+    throw new Error("Expected ArrayBuffer from pkcs8 exportKey");
+  }
+  const bytes = new Uint8Array(pkcs8Buffer);
+  let binary = "";
+  for (const byte of bytes) {
+    binary += String.fromCharCode(byte);
+  }
+  const base64 = btoa(binary);
+  const lines: string[] = [];
+  for (let offset = 0; offset < base64.length; offset += 64) {
+    lines.push(base64.slice(offset, offset + 64));
+  }
+  return `-----BEGIN PRIVATE KEY-----\n${lines.join("\n")}\n-----END PRIVATE KEY-----\n`;
+}
+
+beforeAll(async () => {
   htmlRewriterHandle = installTestHtmlRewriter();
+  testAcmeAccountKeyPem = await generateTestP384AccountKeyPem();
 });
 
 afterEach(() => {
@@ -397,6 +452,389 @@ function createGitHubFixture(): GitHubFixtureState {
   return state;
 }
 
+interface StubDnsTxtRecord {
+  readonly id: string;
+  readonly name: string;
+  readonly content: string;
+  readonly ttl: number;
+}
+
+interface AcmeDnsFixtureState {
+  acmeErrorMode: "none" | "orderInvalid";
+  cloudflareCreateFailIndex: number | null;
+  readonly createdDnsRecords: StubDnsTxtRecord[];
+  readonly activeDnsRecords: Map<string, StubDnsTxtRecord>;
+  readonly deletedDnsRecordIds: string[];
+  readonly fetchFn: FetchFn;
+}
+
+const AcmeFlattenedJwsSchema = valibot.object({
+  protected: valibot.string(),
+  payload: valibot.string(),
+  signature: valibot.string(),
+});
+
+const AcmeProtectedHeaderSchema = valibot.object({
+  alg: valibot.string(),
+  nonce: valibot.string(),
+  url: valibot.string(),
+  jwk: valibot.optional(
+    valibot.object({
+      kty: valibot.literal("EC"),
+      crv: valibot.literal("P-384"),
+      x: valibot.string(),
+      y: valibot.string(),
+    }),
+  ),
+  kid: valibot.optional(valibot.string()),
+});
+
+const AcmeNewOrderBodySchema = valibot.object({
+  identifiers: valibot.array(
+    valibot.object({
+      type: valibot.literal("dns"),
+      value: valibot.string(),
+    }),
+  ),
+});
+
+const AcmeFinalizeBodySchema = valibot.object({
+  csr: valibot.string(),
+});
+
+const CloudflareTxtBodySchema = valibot.object({
+  type: valibot.literal("TXT"),
+  name: valibot.string(),
+  content: valibot.string(),
+  ttl: valibot.number(),
+});
+
+function decodeBase64UrlForTest(encoded: string): Uint8Array {
+  const paddingLength = (4 - (encoded.length % 4)) % 4;
+  const padded = `${encoded.replaceAll("-", "+").replaceAll("_", "/")}${"=".repeat(paddingLength)}`;
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+  return bytes;
+}
+
+function createAcmeDnsFixture(): AcmeDnsFixtureState {
+  let nonceSequence = 0;
+  const validNonces = new Set<string>();
+  const issueNonce = (): string => {
+    nonceSequence += 1;
+    const nonce = `test-nonce-${nonceSequence}`;
+    validNonces.add(nonce);
+    return nonce;
+  };
+
+  interface StubAuthorization {
+    readonly id: string;
+    readonly url: string;
+    readonly challengeUrl: string;
+    readonly baseDomain: string;
+    readonly isWildcard: boolean;
+    readonly token: string;
+    status: "pending" | "valid";
+  }
+
+  let accountVerifyKey: CryptoKey | null = null;
+  let accountThumbprint: string | null = null;
+  let orderDomains: string[] = [];
+  let authorizations: StubAuthorization[] = [];
+  let orderStatus: "pending" | "ready" | "valid" | "invalid" = "pending";
+  let dnsRecordSequence = 0;
+  let dnsCreateAttempts = 0;
+
+  const state: AcmeDnsFixtureState = {
+    acmeErrorMode: "none",
+    cloudflareCreateFailIndex: null,
+    createdDnsRecords: [],
+    activeDnsRecords: new Map<string, StubDnsTxtRecord>(),
+    deletedDnsRecordIds: [],
+    fetchFn: async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      const headers = new Headers(init?.headers);
+
+      const cloudflareRecordsUrl = `https://api.cloudflare.com/client/v4/zones/${TEST_CLOUDFLARE_ZONE_ID}/dns_records`;
+      if (url === cloudflareRecordsUrl && method === "POST") {
+        expect(headers.get("Authorization")).toBe(`Bearer ${TEST_CLOUDFLARE_DNS_API_TOKEN}`);
+        const attemptIndex = dnsCreateAttempts;
+        dnsCreateAttempts += 1;
+        if (state.cloudflareCreateFailIndex === attemptIndex) {
+          return jsonResponse(
+            {
+              success: false,
+              errors: [{ code: 10000, message: "Cloudflare DNS write error" }],
+            },
+            500,
+          );
+        }
+
+        const parsedBody = valibot.parse(
+          CloudflareTxtBodySchema,
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        );
+        dnsRecordSequence += 1;
+        const record: StubDnsTxtRecord = {
+          id: `cf-txt-${dnsRecordSequence}`,
+          name: parsedBody.name,
+          content: parsedBody.content,
+          ttl: parsedBody.ttl,
+        };
+        state.createdDnsRecords.push(record);
+        state.activeDnsRecords.set(record.id, record);
+        return jsonResponse({ success: true, result: { id: record.id } }, 200);
+      }
+
+      const cloudflareDeletePrefix = `${cloudflareRecordsUrl}/`;
+      if (url.startsWith(cloudflareDeletePrefix) && method === "DELETE") {
+        expect(headers.get("Authorization")).toBe(`Bearer ${TEST_CLOUDFLARE_DNS_API_TOKEN}`);
+        const recordId = decodeURIComponent(url.slice(cloudflareDeletePrefix.length));
+        state.activeDnsRecords.delete(recordId);
+        state.deletedDnsRecordIds.push(recordId);
+        return jsonResponse({ success: true, result: { id: recordId } }, 200);
+      }
+
+      if (url === TEST_ACME_DIRECTORY_URL && method === "GET") {
+        return jsonResponse({
+          newNonce: TEST_ACME_NEW_NONCE_URL,
+          newAccount: TEST_ACME_NEW_ACCOUNT_URL,
+          newOrder: TEST_ACME_NEW_ORDER_URL,
+        });
+      }
+
+      if (url === TEST_ACME_NEW_NONCE_URL && method === "HEAD") {
+        return new Response(null, {
+          status: 200,
+          headers: { "Replay-Nonce": issueNonce() },
+        });
+      }
+
+      if (url.startsWith(TEST_ACME_ORIGIN) && method === "POST") {
+        expect(headers.get("Content-Type")).toBe("application/jose+json");
+        const jws = valibot.parse(
+          AcmeFlattenedJwsSchema,
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        );
+        const protectedHeader = valibot.parse(
+          AcmeProtectedHeaderSchema,
+          JSON.parse(textDecoder.decode(decodeBase64UrlForTest(jws.protected))),
+        );
+        expect(protectedHeader.alg).toBe("ES384");
+        expect(protectedHeader.url).toBe(url);
+        expect(validNonces.has(protectedHeader.nonce)).toBe(true);
+        validNonces.delete(protectedHeader.nonce);
+
+        if (url === TEST_ACME_NEW_ACCOUNT_URL) {
+          const jwk = protectedHeader.jwk;
+          expect(jwk).toBeDefined();
+          if (jwk === undefined) {
+            throw new Error("Expected jwk header on newAccount");
+          }
+          accountVerifyKey = await crypto.subtle.importKey(
+            "jwk",
+            jwk,
+            { name: "ECDSA", namedCurve: "P-384" },
+            true,
+            ["verify"],
+          );
+          const thumbprintDigest = await crypto.subtle.digest(
+            "SHA-256",
+            textEncoder.encode(JSON.stringify({ crv: jwk.crv, kty: jwk.kty, x: jwk.x, y: jwk.y })),
+          );
+          accountThumbprint = encodeBase64Url(new Uint8Array(thumbprintDigest));
+        } else {
+          expect(protectedHeader.kid).toBe(TEST_ACME_ACCOUNT_URL);
+        }
+
+        if (accountVerifyKey === null) {
+          throw new Error("Missing verified ACME account key");
+        }
+        const isSignatureValid = await crypto.subtle.verify(
+          { name: "ECDSA", hash: "SHA-384" },
+          accountVerifyKey,
+          decodeBase64UrlForTest(jws.signature),
+          textEncoder.encode(`${jws.protected}.${jws.payload}`),
+        );
+        expect(isSignatureValid).toBe(true);
+
+        const decodedPayload =
+          jws.payload === "" ? null : textDecoder.decode(decodeBase64UrlForTest(jws.payload));
+
+        const acmeJson = (
+          payload: unknown,
+          status: number = 200,
+          extraHeaders: Readonly<Record<string, string>> = {},
+        ): Response =>
+          new Response(JSON.stringify(payload), {
+            status,
+            headers: {
+              "Content-Type": "application/json",
+              "Replay-Nonce": issueNonce(),
+              ...extraHeaders,
+            },
+          });
+
+        if (url === TEST_ACME_NEW_ACCOUNT_URL) {
+          return acmeJson({ status: "valid" }, 200, { Location: TEST_ACME_ACCOUNT_URL });
+        }
+
+        if (url === TEST_ACME_NEW_ORDER_URL) {
+          const orderReq = valibot.parse(
+            AcmeNewOrderBodySchema,
+            JSON.parse(decodedPayload ?? "{}"),
+          );
+          orderDomains = orderReq.identifiers.map((identifier) => identifier.value);
+          authorizations = orderReq.identifiers.map((identifier, index) => {
+            const id = String(index + 1);
+            const isWildcard = identifier.value.startsWith("*.");
+            const baseDomain = isWildcard
+              ? identifier.value.slice(2).toLowerCase()
+              : identifier.value.toLowerCase();
+            return {
+              id,
+              url: `${TEST_ACME_ORIGIN}/acme/authz/${id}`,
+              challengeUrl: `${TEST_ACME_ORIGIN}/acme/chall/${id}`,
+              baseDomain,
+              isWildcard,
+              token: `dns01-token-${id}`,
+              status: "pending",
+            };
+          });
+          orderStatus = "pending";
+          return acmeJson(
+            {
+              status: orderStatus,
+              identifiers: orderDomains.map((value) => ({ type: "dns", value })),
+              authorizations: authorizations.map((entry) => entry.url),
+              finalize: TEST_ACME_FINALIZE_URL,
+            },
+            201,
+            { Location: TEST_ACME_ORDER_URL },
+          );
+        }
+
+        const matchedAuth = authorizations.find((entry) => entry.url === url);
+        if (matchedAuth !== undefined) {
+          expect(decodedPayload).toBeNull();
+          return acmeJson({
+            identifier: { type: "dns", value: matchedAuth.baseDomain },
+            ...(matchedAuth.isWildcard ? { wildcard: true } : {}),
+            status: matchedAuth.status,
+            challenges: [
+              {
+                type: "dns-01",
+                url: matchedAuth.challengeUrl,
+                token: matchedAuth.token,
+              },
+            ],
+          });
+        }
+
+        const matchedChallenge = authorizations.find((entry) => entry.challengeUrl === url);
+        if (matchedChallenge !== undefined) {
+          expect(decodedPayload).toBe("{}");
+          if (accountThumbprint === null) {
+            throw new Error("Missing ACME account thumbprint");
+          }
+          const expectedTxt = await computeDns01TxtValue(matchedChallenge.token, accountThumbprint);
+          const expectedRecordName = `_acme-challenge.${matchedChallenge.baseDomain}`;
+          const hasMatchingTxt = [...state.activeDnsRecords.values()].some(
+            (record) => record.name === expectedRecordName && record.content === expectedTxt,
+          );
+          expect(hasMatchingTxt).toBe(true);
+          matchedChallenge.status = "valid";
+          if (authorizations.every((entry) => entry.status === "valid")) {
+            orderStatus = state.acmeErrorMode === "orderInvalid" ? "invalid" : "ready";
+          }
+          return acmeJson({ status: "valid" }, 200);
+        }
+
+        if (url === TEST_ACME_ORDER_URL) {
+          expect(decodedPayload).toBeNull();
+          return acmeJson({
+            status: orderStatus,
+            identifiers: orderDomains.map((value) => ({ type: "dns", value })),
+            authorizations: authorizations.map((entry) => entry.url),
+            finalize: TEST_ACME_FINALIZE_URL,
+            ...(orderStatus === "valid" ? { certificate: TEST_ACME_CERTIFICATE_URL } : {}),
+            ...(orderStatus === "invalid"
+              ? {
+                  error: {
+                    type: "urn:ietf:params:acme:error:dns",
+                    detail: "DNS problem: NXDOMAIN looking up TXT",
+                  },
+                }
+              : {}),
+          });
+        }
+
+        if (url === TEST_ACME_FINALIZE_URL) {
+          const finalizeReq = valibot.parse(
+            AcmeFinalizeBodySchema,
+            JSON.parse(decodedPayload ?? "{}"),
+          );
+          expect(finalizeReq.csr.length).toBeGreaterThan(0);
+          orderStatus = "valid";
+          return acmeJson({
+            status: "valid",
+            identifiers: orderDomains.map((value) => ({ type: "dns", value })),
+            authorizations: authorizations.map((entry) => entry.url),
+            finalize: TEST_ACME_FINALIZE_URL,
+            certificate: TEST_ACME_CERTIFICATE_URL,
+          });
+        }
+
+        if (url === TEST_ACME_CERTIFICATE_URL) {
+          expect(decodedPayload).toBeNull();
+          expect(headers.get("Accept")).toBe("application/pem-certificate-chain");
+          return new Response(SAMPLE_CERT_CHAIN_PEM, {
+            status: 200,
+            headers: {
+              "Content-Type": "application/pem-certificate-chain",
+              "Replay-Nonce": issueNonce(),
+            },
+          });
+        }
+      }
+
+      return new Response(`Unhandled ACME/DNS stub request: ${method} ${url}`, { status: 500 });
+    },
+  };
+
+  return state;
+}
+
+const AcmeCertificateResponseTestSchema = valibot.object({
+  domains: valibot.array(valibot.string()),
+  certificate: valibot.string(),
+  privateKey: valibot.string(),
+});
+
+// `bindings.text(...)` narrows `GITHUB_REPO` and `ACME_DIRECTORY_URL` to literal strings in
+// generated Worker types, while Dashboard text bindings can be empty or overridden at runtime.
+function withRuntimeTextBindings(
+  env: Cloudflare.Env,
+  overrides: Partial<Record<"GITHUB_REPO" | "ACME_DIRECTORY_URL", string>>,
+): Cloudflare.Env {
+  return {
+    ...env,
+    ...(overrides.GITHUB_REPO !== undefined
+      ? { GITHUB_REPO: overrides.GITHUB_REPO as Cloudflare.Env["GITHUB_REPO"] }
+      : {}),
+    ...(overrides.ACME_DIRECTORY_URL !== undefined
+      ? {
+          ACME_DIRECTORY_URL: overrides.ACME_DIRECTORY_URL as Cloudflare.Env["ACME_DIRECTORY_URL"],
+        }
+      : {}),
+  };
+}
+
 function createTestEnv(overrides: Partial<Cloudflare.Env> = {}): Cloudflare.Env {
   return {
     ASSETS: createAssetsFetcher(),
@@ -405,24 +843,48 @@ function createTestEnv(overrides: Partial<Cloudflare.Env> = {}): Cloudflare.Env 
     GITHUB_APP_CLIENT_ID: TEST_CLIENT_ID,
     GITHUB_APP_CLIENT_SECRET: TEST_CLIENT_SECRET,
     SESSION_SECRET: TEST_SESSION_SECRET,
-    ACME_CHALLENGE_FILENAME: "acme-token-xyz",
-    ACME_CHALLENGE_CONTENT: "acme-token-xyz.thumbprint-value",
+    ACME_DIRECTORY_URL: TEST_ACME_DIRECTORY_URL,
+    ACME_API_TOKEN: TEST_ACME_API_TOKEN,
+    ACME_ACCOUNT_PRIVATE_KEY: testAcmeAccountKeyPem,
+    CLOUDFLARE_ZONE_ID: TEST_CLOUDFLARE_ZONE_ID,
+    CLOUDFLARE_DNS_API_TOKEN: TEST_CLOUDFLARE_DNS_API_TOKEN,
     ...overrides,
   };
 }
 
-function createTestHarness(envOverrides: Partial<Cloudflare.Env> = {}) {
+function createTestHarness(
+  envOverrides: Partial<Cloudflare.Env> = {},
+  runtimeTextOverrides?: Partial<Record<"GITHUB_REPO" | "ACME_DIRECTORY_URL", string>>,
+) {
   const cache = createMemoryCache();
   const github = createGitHubFixture();
-  const env = createTestEnv(envOverrides);
+  const acmeDns = createAcmeDnsFixture();
+  const baseEnv = createTestEnv(envOverrides);
+  const env =
+    runtimeTextOverrides === undefined
+      ? baseEnv
+      : withRuntimeTextBindings(baseEnv, runtimeTextOverrides);
   const inFlight = new Map<string, Promise<unknown>>();
   let nowMs = BASE_TIME_MS;
 
+  const combinedFetchFn: FetchFn = (input, init) => {
+    const url =
+      typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (
+      url.startsWith(TEST_ACME_ORIGIN) ||
+      url.startsWith("https://api.cloudflare.com/client/v4/")
+    ) {
+      return acmeDns.fetchFn(input, init);
+    }
+    return github.fetchFn(input, init);
+  };
+
   const app = createWorkerApp({
     cache,
-    fetchFn: github.fetchFn,
+    fetchFn: combinedFetchFn,
     now: () => nowMs,
     inFlight,
+    sleep: async () => undefined,
   });
 
   const pendingTasks: Promise<unknown>[] = [];
@@ -443,6 +905,7 @@ function createTestHarness(envOverrides: Partial<Cloudflare.Env> = {}) {
     app,
     cache,
     github,
+    acmeDns,
     env,
     request,
     setNow: (ms: number) => {
@@ -463,28 +926,15 @@ function extractSetCookiePair(setCookieHeader: string): string {
 // Test Suites
 // ---------------------------------------------------------------------------
 
-describe("ACME challenge and RSS feed routes", () => {
-  it("serves 200 text/plain on exact ACME token match and 404 on wrong token or empty config", async () => {
+describe("RSS feed and removed HTTP-01 challenge routes", () => {
+  it("returns the 404 HTML shell for removed GET /.well-known/acme-challenge/:token paths", async () => {
     const harness = createTestHarness();
 
-    const okResponse = await harness.request("/.well-known/acme-challenge/acme-token-xyz");
-    expect(okResponse.status).toBe(200);
-    expect(okResponse.headers.get("Content-Type")).toBe("text/plain; charset=utf-8");
-    expect(okResponse.headers.get("Cache-Control")).toBe("no-store");
-    expect(await okResponse.text()).toBe("acme-token-xyz.thumbprint-value");
-
-    const wrongToken = await harness.request("/.well-known/acme-challenge/wrong-token");
-    expect(wrongToken.status).toBe(404);
-    expect(wrongToken.headers.get("Content-Type")).toBe("text/plain; charset=utf-8");
-
-    const disabledHarness = createTestHarness({
-      ACME_CHALLENGE_FILENAME: "",
-      ACME_CHALLENGE_CONTENT: "unused",
-    });
-    const disabledResponse = await disabledHarness.request(
-      "/.well-known/acme-challenge/acme-token-xyz",
-    );
-    expect(disabledResponse.status).toBe(404);
+    const response = await harness.request("/.well-known/acme-challenge/anything");
+    expect(response.status).toBe(404);
+    expect(response.headers.get("Content-Type")).toBe("text/html; charset=utf-8");
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    expect(await response.text()).toContain(`<title>Not Found - ${SITE_TITLE}</title>`);
   });
 
   it("serves valid RSS 2.0 XML on GET /rss.xml", async () => {
@@ -1189,10 +1639,6 @@ describe("HTML shell document routes, feature isolation, and non-redirect invari
     expect(rssRes.status).toBe(200);
     expect(await rssRes.text()).toContain(`<link>${SITE_ORIGIN}/2025/second-post</link>`);
 
-    const acmeRes = await harness.request("/.well-known/acme-challenge/acme-token-xyz");
-    expect(acmeRes.status).toBe(200);
-    expect(await acmeRes.text()).toBe("acme-token-xyz.thumbprint-value");
-
     const homeRes = await harness.request("/");
     expect(homeRes.status).toBe(200);
 
@@ -1278,6 +1724,251 @@ describe("HTML shell document routes, feature isolation, and non-redirect invari
     expect(errorSpy).toHaveBeenCalledTimes(2);
     for (const [logged] of errorSpy.mock.calls) {
       expect(String(logged)).not.toContain(secretToken);
+    }
+  });
+
+  it("isolates blog content, RSS, and comment routes when all ACME and Cloudflare bindings are empty", async () => {
+    const harness = createTestHarness(
+      {
+        ACME_API_TOKEN: "",
+        ACME_ACCOUNT_PRIVATE_KEY: "",
+        CLOUDFLARE_ZONE_ID: "",
+        CLOUDFLARE_DNS_API_TOKEN: "",
+      },
+      { ACME_DIRECTORY_URL: "" },
+    );
+
+    const postsRes = await harness.request("/api/posts");
+    expect(postsRes.status).toBe(200);
+
+    const pagesRes = await harness.request("/api/pages");
+    expect(pagesRes.status).toBe(200);
+
+    const rssRes = await harness.request("/rss.xml");
+    expect(rssRes.status).toBe(200);
+    expect(await rssRes.text()).toContain(`<link>${SITE_ORIGIN}/2025/second-post</link>`);
+
+    const commentsRes = await harness.request("/api/comments/101");
+    expect(commentsRes.status).toBe(200);
+
+    const authMeRes = await harness.request("/api/comments/auth/me");
+    expect(authMeRes.status).toBe(200);
+    expect(await authMeRes.json()).toEqual({
+      authenticated: false,
+      user: null,
+    } satisfies AuthMeResponse);
+
+    const homeRes = await harness.request("/");
+    expect(homeRes.status).toBe(200);
+  });
+
+  it("isolates POST /api/acme when all blog and comment GitHub/session bindings are empty", async () => {
+    const harness = createTestHarness(
+      {
+        GITHUB_TOKEN: "",
+        GITHUB_APP_CLIENT_ID: "",
+        GITHUB_APP_CLIENT_SECRET: "",
+        SESSION_SECRET: "",
+      },
+      { GITHUB_REPO: "" },
+    );
+
+    const res = await harness.request("/api/acme?domain=eaimty.com", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${TEST_ACME_API_TOKEN}` },
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Cache-Control")).toBe("no-store");
+    const body = valibot.parse(
+      AcmeCertificateResponseTestSchema,
+      await res.json(),
+    ) satisfies AcmeCertificateResponse;
+    expect(body.domains).toEqual(["eaimty.com"]);
+    expect(body.certificate).toBe(SAMPLE_CERT_CHAIN_PEM);
+    expect(harness.acmeDns.createdDnsRecords.length).toBe(1);
+    expect(harness.acmeDns.activeDnsRecords.size).toBe(0);
+  });
+});
+
+describe("ACME v2 DNS-01 certificate issuance API (POST /api/acme)", () => {
+  it("returns 404 JSON on GET /api/acme?domain=eaimty.com", async () => {
+    const harness = createTestHarness();
+
+    const res = await harness.request("/api/acme?domain=eaimty.com", {
+      method: "GET",
+      headers: { Authorization: `Bearer ${TEST_ACME_API_TOKEN}` },
+    });
+    expect(res.status).toBe(404);
+    expect(res.headers.get("Content-Type")).toContain("application/json");
+    expect(await res.json()).toEqual({ error: "Not found" } satisfies ApiError);
+  });
+
+  it("returns 500 JSON with Cache-Control: no-store without leaking short or empty ACME_API_TOKEN", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const shortSecret = "too-short-secret-token";
+
+    for (const badToken of ["", shortSecret]) {
+      const harness = createTestHarness({ ACME_API_TOKEN: badToken });
+      const res = await harness.request("/api/acme?domain=eaimty.com", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${shortSecret}` },
+      });
+      expect(res.status).toBe(500);
+      expect(res.headers.get("Content-Type")).toContain("application/json");
+      expect(res.headers.get("Cache-Control")).toBe("no-store");
+      const text = await res.text();
+      expect(JSON.parse(text)).toEqual({ error: "Internal server error" } satisfies ApiError);
+      expect(text).not.toContain(shortSecret);
+    }
+
+    expect(errorSpy).toHaveBeenCalledTimes(2);
+    for (const [logged] of errorSpy.mock.calls) {
+      expect(String(logged)).not.toContain(shortSecret);
+    }
+  });
+
+  it("returns 401 with WWW-Authenticate: Bearer and no-store before query parsing on missing or invalid auth", async () => {
+    const harness = createTestHarness();
+
+    const authHeaders: readonly (Record<string, string> | undefined)[] = [
+      undefined,
+      { Authorization: `Basic ${TEST_ACME_API_TOKEN}` },
+      { Authorization: "Bearer " },
+      { Authorization: "Bearer wrong-acme-token-0123456789abcdef0123" },
+      { Authorization: `Bearer ${TEST_ACME_API_TOKEN} extra` },
+    ];
+
+    for (const headers of authHeaders) {
+      const res = await harness.request("/api/acme?unknown=1&domain=evil.com", {
+        method: "POST",
+        ...(headers !== undefined ? { headers } : {}),
+      });
+      expect(res.status).toBe(401);
+      expect(res.headers.get("WWW-Authenticate")).toBe("Bearer");
+      expect(res.headers.get("Cache-Control")).toBe("no-store");
+      expect(await res.json()).toEqual({ error: "Unauthorized" } satisfies ApiError);
+    }
+  });
+
+  it("returns 400 JSON with Cache-Control: no-store for invalid domain query parameters", async () => {
+    const harness = createTestHarness();
+    const invalidPaths = [
+      "/api/acme",
+      "/api/acme?domain=eaimty.com,a.eaimty.com",
+      "/api/acme?domain=eaimty.com&extra=1",
+      "/api/acme?domain=example.com",
+      "/api/acme?domain=noteaimty.com",
+      "/api/acme?domain=eaimty.com&domain=EAIMTY.COM",
+    ];
+
+    for (const path of invalidPaths) {
+      const res = await harness.request(path, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${TEST_ACME_API_TOKEN}` },
+      });
+      expect(res.status, path).toBe(400);
+      expect(res.headers.get("Cache-Control")).toBe("no-store");
+      expect(await res.json()).toEqual({ error: expect.stringMatching(/.+/) });
+    }
+  });
+
+  it("issues a P-384 certificate bundle over DNS-01 for apex and wildcard domains and deletes all TXT records", async () => {
+    const harness = createTestHarness();
+
+    const res = await harness.request("/api/acme?domain=eaimty.com&domain=*.eaimty.com", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${TEST_ACME_API_TOKEN}` },
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Cache-Control")).toBe("no-store");
+
+    const body = valibot.parse(
+      AcmeCertificateResponseTestSchema,
+      await res.json(),
+    ) satisfies AcmeCertificateResponse;
+
+    expect(body.domains).toEqual(["eaimty.com", "*.eaimty.com"]);
+    expect(body.certificate).toBe(SAMPLE_CERT_CHAIN_PEM);
+    expect(body.privateKey.startsWith("-----BEGIN PRIVATE KEY-----\n")).toBe(true);
+    expect(body.privateKey.endsWith("\n-----END PRIVATE KEY-----\n")).toBe(true);
+
+    // Verify returned privateKey is a valid ECDSA P-384 PKCS#8 key.
+    const importedLeafKey = await importAcmeAccountKey(body.privateKey);
+    expect(importedLeafKey.publicJwk.crv).toBe("P-384");
+    expect(importedLeafKey.publicJwk.kty).toBe("EC");
+
+    // Verify both DNS-01 TXT records were created for _acme-challenge.eaimty.com and subsequently deleted.
+    expect(harness.acmeDns.createdDnsRecords.length).toBe(2);
+    expect(harness.acmeDns.createdDnsRecords.map((record) => record.name)).toEqual([
+      "_acme-challenge.eaimty.com",
+      "_acme-challenge.eaimty.com",
+    ]);
+    expect(harness.acmeDns.deletedDnsRecordIds).toEqual(
+      harness.acmeDns.createdDnsRecords.map((record) => record.id),
+    );
+    expect(harness.acmeDns.activeDnsRecords.size).toBe(0);
+  });
+
+  it("returns 502 with no-store, cleans up TXT records, and never leaks secrets on upstream ACME CA or Cloudflare DNS errors", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    // 1. Upstream ACME CA error (order becomes invalid after both TXT records are created)
+    const acmeErrorHarness = createTestHarness();
+    acmeErrorHarness.acmeDns.acmeErrorMode = "orderInvalid";
+    const acmeErrorRes = await acmeErrorHarness.request(
+      "/api/acme?domain=eaimty.com&domain=*.eaimty.com",
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${TEST_ACME_API_TOKEN}` },
+      },
+    );
+    expect(acmeErrorRes.status).toBe(502);
+    expect(acmeErrorRes.headers.get("Cache-Control")).toBe("no-store");
+    const acmeErrorText = await acmeErrorRes.text();
+    expect(JSON.parse(acmeErrorText)).toEqual({
+      error: "ACME certificate issuance failed",
+    } satisfies ApiError);
+    expect(acmeErrorHarness.acmeDns.createdDnsRecords.length).toBe(2);
+    expect(acmeErrorHarness.acmeDns.deletedDnsRecordIds).toEqual(
+      acmeErrorHarness.acmeDns.createdDnsRecords.map((record) => record.id),
+    );
+    expect(acmeErrorHarness.acmeDns.activeDnsRecords.size).toBe(0);
+
+    // 2. Upstream Cloudflare DNS API error (second TXT creation fails after first TXT record was created)
+    const dnsErrorHarness = createTestHarness();
+    dnsErrorHarness.acmeDns.cloudflareCreateFailIndex = 1;
+    const dnsErrorRes = await dnsErrorHarness.request(
+      "/api/acme?domain=eaimty.com&domain=*.eaimty.com",
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${TEST_ACME_API_TOKEN}` },
+      },
+    );
+    expect(dnsErrorRes.status).toBe(502);
+    expect(dnsErrorRes.headers.get("Cache-Control")).toBe("no-store");
+    const dnsErrorText = await dnsErrorRes.text();
+    expect(JSON.parse(dnsErrorText)).toEqual({
+      error: "Cloudflare DNS API error during ACME issuance",
+    } satisfies ApiError);
+    expect(dnsErrorHarness.acmeDns.createdDnsRecords.length).toBe(1);
+    expect(dnsErrorHarness.acmeDns.deletedDnsRecordIds).toEqual(
+      dnsErrorHarness.acmeDns.createdDnsRecords.map((record) => record.id),
+    );
+    expect(dnsErrorHarness.acmeDns.activeDnsRecords.size).toBe(0);
+
+    // Neither HTTP responses nor structured logs may contain secrets.
+    expect(errorSpy).toHaveBeenCalledTimes(2);
+    const secrets = [
+      TEST_ACME_API_TOKEN,
+      TEST_CLOUDFLARE_DNS_API_TOKEN,
+      testAcmeAccountKeyPem.trim(),
+    ];
+    for (const secret of secrets) {
+      expect(acmeErrorText).not.toContain(secret);
+      expect(dnsErrorText).not.toContain(secret);
+      for (const [logged] of errorSpy.mock.calls) {
+        expect(String(logged)).not.toContain(secret);
+      }
     }
   });
 });
