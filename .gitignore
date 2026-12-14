@@ -1,2 +1,6 @@
-public/
+node_modules/
+dist/
+.cloudflare/
+.dev.vars
 .DS_Store
+*.tsbuildinfo

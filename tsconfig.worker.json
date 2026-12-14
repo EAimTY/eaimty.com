@@ -1,0 +1,28 @@
+{
+  "compilerOptions": {
+    "composite": true,
+    "target": "ESNext",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ESNext"],
+    "types": [],
+    "allowImportingTsExtensions": true,
+    "emitDeclarationOnly": true,
+    "declarationDir": "./node_modules/.tmp/tsc/worker",
+    "tsBuildInfoFile": "./node_modules/.tmp/tsc/worker.tsbuildinfo",
+    "rootDir": ".",
+    "isolatedModules": true,
+    "skipLibCheck": true,
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "noPropertyAccessFromIndexSignature": true,
+    "verbatimModuleSyntax": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true
+  },
+  "include": ["src/worker/**/*", ".cloudflare/types/index.d.ts"],
+  "references": [{ "path": "./tsconfig.shared.json" }]
+}

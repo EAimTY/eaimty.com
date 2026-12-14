@@ -1,0 +1,1283 @@
+/**
+ * End-to-end HTTP integration tests for the Cloudflare Worker Hono application (`createWorkerApp`), exercising routing priority, caching & invalidation, GitHub App OAuth flows, comment mutations, SEO/OpenGraph HTML shell rewriting, feature isolation, and strict non-redirect invariants.
+ *
+ * # Test Harness
+ * - Runs completely in-process with `Cloudflare.Env` fixtures, an injectable in-memory `EdgeCacheStorage`, a stateful GitHub GraphQL/REST/OAuth stub `fetchFn`, a stub `ASSETS` `Fetcher`, and the shared test-only `HTMLRewriter` harness (`test-html-rewriter.ts`) installed via `beforeAll`/`afterAll` only when native `HTMLRewriter` is absent.
+ */
+
+import * as valibot from "valibot";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  type ApiError,
+  type AuthMeResponse,
+  type CommentItem,
+  type PageDetail,
+  type PageSummary,
+  type PostDetail,
+  type PostSummary,
+  SITE_ORIGIN,
+  SITE_TITLE,
+  serializePageIssueBody,
+  serializePostIssueBody,
+} from "../shared/index.ts";
+import { createWorkerApp } from "./app.ts";
+import {
+  CACHED_AT_HEADER,
+  type EdgeCacheStorage,
+  invalidateCacheKey,
+  postsCacheKey,
+  rssCacheKey,
+} from "./cache.ts";
+import type { FetchFn } from "./github.ts";
+import {
+  encryptOAuthStateCookie,
+  encryptSessionToken,
+  OAUTH_STATE_COOKIE_NAME,
+  SESSION_COOKIE_NAME,
+} from "./session.ts";
+import { type InstalledHtmlRewriterHandle, installTestHtmlRewriter } from "./test-html-rewriter.ts";
+
+const TEST_SESSION_SECRET = "e2e-test-session-secret-0123456789abcdef";
+const TEST_CLIENT_ID = "Iv1.testClientId123";
+const TEST_CLIENT_SECRET = "test-client-secret-abcdef";
+const BASE_TIME_MS = 1_750_000_000_000;
+
+const INDEX_HTML_FIXTURE = `<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="EAimTY's Blog" />
+    <link rel="icon" href="/favicon.ico" />
+    <title>EAimTY's Blog</title>
+  </head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>`;
+
+let htmlRewriterHandle: InstalledHtmlRewriterHandle | null = null;
+
+beforeAll(() => {
+  htmlRewriterHandle = installTestHtmlRewriter();
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+afterAll(() => {
+  htmlRewriterHandle?.restore();
+  htmlRewriterHandle = null;
+});
+
+// ---------------------------------------------------------------------------
+// In-process Worker fixtures (Memory cache, ASSETS Fetcher, GitHub stub)
+// ---------------------------------------------------------------------------
+
+interface StubCommentNode {
+  readonly databaseId: number;
+  readonly id: string;
+  readonly createdAt: string;
+  readonly body: string;
+  readonly author: {
+    readonly login: string;
+    readonly avatarUrl: string;
+    readonly url: string;
+  } | null;
+}
+
+interface StubIssueNode {
+  readonly number: number;
+  readonly title: string;
+  readonly body: string;
+  readonly labels: {
+    readonly nodes: readonly { readonly name: string }[];
+  };
+}
+
+interface GitHubFixtureState {
+  postsQueries: number;
+  pagesQueries: number;
+  commentsQueries: number;
+  postsEndpointStatus: 200 | 500;
+  userEndpointStatus: 200 | 401 | 500;
+  createCommentStatus: 201 | 401 | 500;
+  lastTokenExchangeBody: Record<string, unknown> | null;
+  readonly postNodes: StubIssueNode[];
+  readonly commentsByIssue: Map<number, StubCommentNode[]>;
+  readonly fetchFn: FetchFn;
+}
+
+function createMemoryCache(): EdgeCacheStorage & { readonly entries: Map<string, Response> } {
+  const entries = new Map<string, Response>();
+  return {
+    entries,
+    async match(request: Request): Promise<Response | undefined> {
+      const stored = entries.get(request.url);
+      return stored === undefined ? undefined : stored.clone();
+    },
+    async put(request: Request, response: Response): Promise<void> {
+      entries.set(request.url, response.clone());
+    },
+    async delete(request: Request): Promise<boolean> {
+      return entries.delete(request.url);
+    },
+  };
+}
+
+function createAssetsFetcher(html: string = INDEX_HTML_FIXTURE): Fetcher {
+  return {
+    async fetch(input: RequestInfo | URL): Promise<Response> {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/index.html")) {
+        return new Response(html, {
+          status: 200,
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        });
+      }
+      return new Response("Not found", { status: 404 });
+    },
+    connect(): never {
+      throw new Error("connect not implemented in ASSETS stub");
+    },
+  };
+}
+
+function jsonResponse(payload: unknown, status: number = 200): Response {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { "Content-Type": "application/json; charset=utf-8" },
+  });
+}
+
+function createGitHubFixture(): GitHubFixtureState {
+  const commentsByIssue = new Map<number, StubCommentNode[]>([
+    [
+      101,
+      [
+        {
+          databaseId: 9001,
+          id: "IC_9001",
+          createdAt: "2025-05-03T10:00:00Z",
+          body: "GitHub comment from octocat",
+          author: {
+            login: "octocat",
+            avatarUrl: "https://avatars.githubusercontent.com/u/583231?v=4",
+            url: "https://github.com/octocat",
+          },
+        },
+        {
+          databaseId: 9002,
+          id: "IC_9002",
+          createdAt: "2025-05-02T09:00:00Z",
+          body: "Comment from deleted user",
+          author: null,
+        },
+      ],
+    ],
+  ]);
+
+  let nextCommentId = 9100;
+
+  const postNodes: StubIssueNode[] = [
+    {
+      number: 101,
+      title: "Hello Cloudflare & Workers",
+      body: serializePostIssueBody(
+        {
+          date: "2025-05-01",
+          slug: "hello-workers",
+          legacy_comments: [
+            {
+              user: {
+                login: "legacy-alice",
+                avatar_url: "https://secure.gravatar.com/avatar/alice?d=retro",
+                html_url: "http://alice.example.com",
+              },
+              created_at: "2025-05-01T12:00:00Z",
+              body: "Earliest legacy comment",
+            },
+          ],
+        },
+        "First post **body** with <!--more--> marker.",
+      ),
+      labels: { nodes: [{ name: "post" }] },
+    },
+    {
+      number: 102,
+      title: "Second 2025 Post",
+      body: serializePostIssueBody(
+        { date: "2025-06-10", slug: "second-post", legacy_comments: [] },
+        "Newer 2025 post content.",
+      ),
+      labels: { nodes: [{ name: "post" }] },
+    },
+    {
+      number: 100,
+      title: "Archive 2023 Post",
+      body: serializePostIssueBody(
+        { date: "2023-11-20", slug: "archive-2023", legacy_comments: [] },
+        "Older 2023 post content.",
+      ),
+      labels: { nodes: [{ name: "post" }] },
+    },
+  ];
+
+  const pageNodes = [
+    {
+      number: 202,
+      title: "Links",
+      body: serializePageIssueBody({ slug: "links", weight: 20 }, "Friends & links."),
+      labels: { nodes: [{ name: "page" }] },
+    },
+    {
+      number: 201,
+      title: "About",
+      body: serializePageIssueBody({ slug: "about", weight: 10 }, "About **EAimTY**."),
+      labels: { nodes: [{ name: "page" }] },
+    },
+  ];
+
+  const state: GitHubFixtureState = {
+    postsQueries: 0,
+    pagesQueries: 0,
+    commentsQueries: 0,
+    postsEndpointStatus: 200,
+    userEndpointStatus: 200,
+    createCommentStatus: 201,
+    lastTokenExchangeBody: null,
+    postNodes,
+    commentsByIssue,
+    fetchFn: async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+
+      if (url === "https://api.github.com/graphql" && method === "POST") {
+        const parsed: unknown = JSON.parse(typeof init?.body === "string" ? init.body : "{}");
+        const req = valibot.parse(
+          valibot.object({
+            query: valibot.string(),
+            variables: valibot.record(valibot.string(), valibot.unknown()),
+          }),
+          parsed,
+        );
+
+        if (req.query.includes("query FetchPosts")) {
+          state.postsQueries += 1;
+          if (state.postsEndpointStatus === 500) {
+            return jsonResponse({ message: "Upstream GraphQL outage" }, 500);
+          }
+          return jsonResponse({
+            data: {
+              repository: {
+                issues: {
+                  nodes: postNodes,
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                },
+              },
+            },
+          });
+        }
+
+        if (req.query.includes("query FetchPages")) {
+          state.pagesQueries += 1;
+          return jsonResponse({
+            data: {
+              repository: {
+                issues: {
+                  nodes: pageNodes,
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                },
+              },
+            },
+          });
+        }
+
+        if (req.query.includes("query FetchIssueComments")) {
+          state.commentsQueries += 1;
+          const { issueNumber } = valibot.parse(
+            valibot.object({ issueNumber: valibot.number() }),
+            req.variables,
+          );
+          const nodes = commentsByIssue.get(issueNumber) ?? [];
+          return jsonResponse({
+            data: {
+              repository: {
+                issue: {
+                  comments: {
+                    nodes,
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                  },
+                },
+              },
+            },
+          });
+        }
+      }
+
+      if (url === "https://github.com/login/oauth/access_token" && method === "POST") {
+        const parsed: unknown = JSON.parse(typeof init?.body === "string" ? init.body : "{}");
+        const bodyRecord = valibot.parse(
+          valibot.record(valibot.string(), valibot.unknown()),
+          parsed,
+        );
+        state.lastTokenExchangeBody = bodyRecord;
+        return jsonResponse({ access_token: "ghu_freshOAuthToken" });
+      }
+
+      if (url === "https://api.github.com/user" && method === "GET") {
+        if (state.userEndpointStatus === 401) {
+          return jsonResponse({ message: "Bad credentials" }, 401);
+        }
+        if (state.userEndpointStatus === 500) {
+          return jsonResponse({ message: "Internal error" }, 500);
+        }
+        return jsonResponse({
+          login: "commenter",
+          avatar_url: "https://avatars.githubusercontent.com/u/42?v=4",
+          html_url: "https://github.com/commenter",
+        });
+      }
+
+      const createCommentMatch =
+        /^https:\/\/api\.github\.com\/repos\/EAimTY\/eaimty\.com\/issues\/(\d+)\/comments$/.exec(
+          url,
+        );
+      if (createCommentMatch !== null && method === "POST") {
+        if (state.createCommentStatus === 401) {
+          return jsonResponse({ message: "Bad credentials" }, 401);
+        }
+        if (state.createCommentStatus === 500) {
+          return jsonResponse({ message: "Server error" }, 500);
+        }
+
+        const issueNumber = Number(createCommentMatch[1]);
+        const parsed: unknown = JSON.parse(typeof init?.body === "string" ? init.body : "{}");
+        const payload = valibot.parse(valibot.object({ body: valibot.string() }), parsed);
+
+        const createdId = nextCommentId;
+        nextCommentId += 1;
+        const createdAt = "2025-05-04T15:30:00Z";
+        const newNode: StubCommentNode = {
+          databaseId: createdId,
+          id: `IC_${createdId}`,
+          createdAt,
+          body: payload.body,
+          author: {
+            login: "commenter",
+            avatarUrl: "https://avatars.githubusercontent.com/u/42?v=4",
+            url: "https://github.com/commenter",
+          },
+        };
+        const existing = commentsByIssue.get(issueNumber) ?? [];
+        commentsByIssue.set(issueNumber, [...existing, newNode]);
+
+        return jsonResponse(
+          {
+            id: createdId,
+            created_at: createdAt,
+            body: payload.body,
+            user: {
+              login: "commenter",
+              avatar_url: "https://avatars.githubusercontent.com/u/42?v=4",
+              html_url: "https://github.com/commenter",
+            },
+          },
+          201,
+        );
+      }
+
+      return new Response(`Unhandled stub request: ${method} ${url}`, { status: 500 });
+    },
+  };
+
+  return state;
+}
+
+function createTestEnv(overrides: Partial<Cloudflare.Env> = {}): Cloudflare.Env {
+  return {
+    ASSETS: createAssetsFetcher(),
+    GITHUB_REPO: "EAimTY/eaimty.com",
+    GITHUB_TOKEN: "ghp_serverTestToken",
+    GITHUB_APP_CLIENT_ID: TEST_CLIENT_ID,
+    GITHUB_APP_CLIENT_SECRET: TEST_CLIENT_SECRET,
+    SESSION_SECRET: TEST_SESSION_SECRET,
+    ACME_CHALLENGE_FILENAME: "acme-token-xyz",
+    ACME_CHALLENGE_CONTENT: "acme-token-xyz.thumbprint-value",
+    ...overrides,
+  };
+}
+
+function createTestHarness(envOverrides: Partial<Cloudflare.Env> = {}) {
+  const cache = createMemoryCache();
+  const github = createGitHubFixture();
+  const env = createTestEnv(envOverrides);
+  const inFlight = new Map<string, Promise<unknown>>();
+  let nowMs = BASE_TIME_MS;
+
+  const app = createWorkerApp({
+    cache,
+    fetchFn: github.fetchFn,
+    now: () => nowMs,
+    inFlight,
+  });
+
+  const pendingTasks: Promise<unknown>[] = [];
+  const executionCtx = {
+    waitUntil(promise: Promise<unknown>): void {
+      pendingTasks.push(promise);
+    },
+    passThroughOnException(): void {},
+    props: {},
+  };
+
+  async function request(pathOrUrl: string, init?: RequestInit): Promise<Response> {
+    const url = pathOrUrl.startsWith("http") ? pathOrUrl : `${SITE_ORIGIN}${pathOrUrl}`;
+    return app.fetch(new Request(url, init), env, executionCtx);
+  }
+
+  return {
+    app,
+    cache,
+    github,
+    env,
+    request,
+    setNow: (ms: number) => {
+      nowMs = ms;
+    },
+    flushWaitUntil: async () => {
+      await Promise.all(pendingTasks.splice(0, pendingTasks.length));
+    },
+  };
+}
+
+function extractSetCookiePair(setCookieHeader: string): string {
+  const semiIndex = setCookieHeader.indexOf(";");
+  return semiIndex === -1 ? setCookieHeader : setCookieHeader.slice(0, semiIndex);
+}
+
+// ---------------------------------------------------------------------------
+// Test Suites
+// ---------------------------------------------------------------------------
+
+describe("ACME challenge and RSS feed routes", () => {
+  it("serves 200 text/plain on exact ACME token match and 404 on wrong token or empty config", async () => {
+    const harness = createTestHarness();
+
+    const okResponse = await harness.request("/.well-known/acme-challenge/acme-token-xyz");
+    expect(okResponse.status).toBe(200);
+    expect(okResponse.headers.get("Content-Type")).toBe("text/plain; charset=utf-8");
+    expect(okResponse.headers.get("Cache-Control")).toBe("no-store");
+    expect(await okResponse.text()).toBe("acme-token-xyz.thumbprint-value");
+
+    const wrongToken = await harness.request("/.well-known/acme-challenge/wrong-token");
+    expect(wrongToken.status).toBe(404);
+    expect(wrongToken.headers.get("Content-Type")).toBe("text/plain; charset=utf-8");
+
+    const disabledHarness = createTestHarness({
+      ACME_CHALLENGE_FILENAME: "",
+      ACME_CHALLENGE_CONTENT: "unused",
+    });
+    const disabledResponse = await disabledHarness.request(
+      "/.well-known/acme-challenge/acme-token-xyz",
+    );
+    expect(disabledResponse.status).toBe(404);
+  });
+
+  it("serves valid RSS 2.0 XML on GET /rss.xml", async () => {
+    const harness = createTestHarness();
+    const response = await harness.request("/rss.xml");
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Content-Type")).toBe("application/rss+xml; charset=utf-8");
+    expect(response.headers.get("Cache-Control")).toBe("public, max-age=300");
+
+    const xml = await response.text();
+    expect(xml).toContain('<?xml version="1.0" encoding="UTF-8"?>');
+    expect(xml).toContain('<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">');
+    expect(xml).toContain(`<link>${SITE_ORIGIN}/2025/second-post</link>`);
+    expect(xml).toContain(`<link>${SITE_ORIGIN}/2025/hello-workers</link>`);
+    expect(xml).toContain("<lastBuildDate>Tue, 10 Jun 2025 00:00:00 GMT</lastBuildDate>");
+  });
+
+  it("avoids SWR double-staleness on /rss.xml when both posts and rss caches are stale", async () => {
+    const harness = createTestHarness();
+
+    // Seed both posts and rss caches at BASE_TIME_MS.
+    const initialRssRes = await harness.request("/rss.xml");
+    expect(initialRssRes.status).toBe(200);
+    const initialXml = await initialRssRes.text();
+    expect(initialXml).toContain(`<link>${SITE_ORIGIN}/2025/second-post</link>`);
+    expect(initialXml).not.toContain("/2025/fresh-swr-post");
+    expect(harness.github.postsQueries).toBe(1);
+
+    // Verify posts cache was also populated at BASE_TIME_MS.
+    const initialPostsRes = await harness.request("/api/posts");
+    expect(initialPostsRes.status).toBe(200);
+    expect(harness.github.postsQueries).toBe(1);
+
+    // Publish a new post upstream on GitHub while both caches age into the SWR stale window.
+    harness.github.postNodes.push({
+      number: 103,
+      title: "Fresh SWR Post",
+      body: serializePostIssueBody(
+        { date: "2025-07-01", slug: "fresh-swr-post", legacy_comments: [] },
+        "Published after initial cache fill.",
+      ),
+      labels: { nodes: [{ name: "post" }] },
+    });
+
+    const staleTimeMs = BASE_TIME_MS + 350_000;
+    harness.setNow(staleTimeMs);
+
+    // Requesting /rss.xml inside the SWR window serves stale XML immediately and refreshes from GitHub.
+    const staleRssRes = await harness.request("/rss.xml");
+    expect(staleRssRes.status).toBe(200);
+    const staleXml = await staleRssRes.text();
+    expect(staleXml).not.toContain("/2025/fresh-swr-post");
+
+    await harness.flushWaitUntil();
+    expect(harness.github.postsQueries).toBe(2);
+
+    // Confirm both rss and posts cache entries were rewritten with fresh data and the new timestamp.
+    const cachedRssEntry = await harness.cache.match(
+      new Request(rssCacheKey(harness.env.GITHUB_REPO)),
+    );
+    expect(cachedRssEntry?.headers.get(CACHED_AT_HEADER)).toBe(String(staleTimeMs));
+    const cachedRssXml = await cachedRssEntry?.text();
+    expect(cachedRssXml).toContain(`<link>${SITE_ORIGIN}/2025/fresh-swr-post</link>`);
+
+    const cachedPostsEntry = await harness.cache.match(
+      new Request(postsCacheKey(harness.env.GITHUB_REPO)),
+    );
+    expect(cachedPostsEntry?.headers.get(CACHED_AT_HEADER)).toBe(String(staleTimeMs));
+
+    // Subsequent requests to /rss.xml and /api/posts serve the fresh post directly from cache.
+    harness.setNow(staleTimeMs + 1_000);
+    const freshRssRes = await harness.request("/rss.xml");
+    expect(freshRssRes.status).toBe(200);
+    expect(await freshRssRes.text()).toContain(`<link>${SITE_ORIGIN}/2025/fresh-swr-post</link>`);
+    expect(harness.github.postsQueries).toBe(2);
+
+    const freshPostsRes = await harness.request("/api/posts");
+    expect(freshPostsRes.status).toBe(200);
+    expect(await freshPostsRes.json()).toEqual([
+      {
+        issueNumber: 103,
+        title: "Fresh SWR Post",
+        date: "2025-07-01",
+        year: "2025",
+        slug: "fresh-swr-post",
+      },
+      {
+        issueNumber: 102,
+        title: "Second 2025 Post",
+        date: "2025-06-10",
+        year: "2025",
+        slug: "second-post",
+      },
+      {
+        issueNumber: 101,
+        title: "Hello Cloudflare & Workers",
+        date: "2025-05-01",
+        year: "2025",
+        slug: "hello-workers",
+      },
+      {
+        issueNumber: 100,
+        title: "Archive 2023 Post",
+        date: "2023-11-20",
+        year: "2023",
+        slug: "archive-2023",
+      },
+    ] satisfies PostSummary[]);
+    expect(harness.github.postsQueries).toBe(2);
+  });
+});
+
+describe("Content JSON APIs (/api/pages, /api/posts, and catch-all)", () => {
+  it("serves /api/pages sorted by weight, handles 200 vs 404, and isolates page cache from posts cache", async () => {
+    const harness = createTestHarness();
+
+    const listRes = await harness.request("/api/pages");
+    expect(listRes.status).toBe(200);
+    expect(await listRes.json()).toEqual([
+      { slug: "about", title: "About", weight: 10 },
+      { slug: "links", title: "Links", weight: 20 },
+    ] satisfies PageSummary[]);
+    expect(harness.github.pagesQueries).toBe(1);
+    expect(harness.github.postsQueries).toBe(0);
+
+    const aboutRes = await harness.request("/api/pages/about");
+    expect(aboutRes.status).toBe(200);
+    expect(await aboutRes.json()).toEqual({
+      issueNumber: 201,
+      title: "About",
+      slug: "about",
+      weight: 10,
+      body: "About **EAimTY**.",
+    } satisfies PageDetail);
+    expect(harness.github.pagesQueries).toBe(1);
+
+    // Populate posts cache and then invalidate posts cache: pages cache remains warm and isolated.
+    const postsRes = await harness.request("/api/posts");
+    expect(postsRes.status).toBe(200);
+    expect(harness.github.postsQueries).toBe(1);
+
+    await invalidateCacheKey(harness.cache, postsCacheKey(harness.env.GITHUB_REPO));
+
+    const pagesAfterPostsInvalidation = await harness.request("/api/pages");
+    expect(pagesAfterPostsInvalidation.status).toBe(200);
+    expect(harness.github.pagesQueries).toBe(1);
+
+    const postsAfterInvalidation = await harness.request("/api/posts");
+    expect(postsAfterInvalidation.status).toBe(200);
+    expect(harness.github.postsQueries).toBe(2);
+
+    const missingPage = await harness.request("/api/pages/does-not-exist");
+    expect(missingPage.status).toBe(404);
+    expect(await missingPage.json()).toEqual({ error: "Page not found" } satisfies ApiError);
+
+    const reservedPage = await harness.request("/api/pages/2025");
+    expect(reservedPage.status).toBe(404);
+    expect(await reservedPage.json()).toEqual({ error: "Page not found" } satisfies ApiError);
+  });
+
+  it("filters /api/posts by year and slug and returns 404 on invalid year, empty year, and missing post", async () => {
+    const harness = createTestHarness();
+
+    const allRes = await harness.request("/api/posts");
+    expect(allRes.status).toBe(200);
+    expect(await allRes.json()).toEqual([
+      {
+        issueNumber: 102,
+        title: "Second 2025 Post",
+        date: "2025-06-10",
+        year: "2025",
+        slug: "second-post",
+      },
+      {
+        issueNumber: 101,
+        title: "Hello Cloudflare & Workers",
+        date: "2025-05-01",
+        year: "2025",
+        slug: "hello-workers",
+      },
+      {
+        issueNumber: 100,
+        title: "Archive 2023 Post",
+        date: "2023-11-20",
+        year: "2023",
+        slug: "archive-2023",
+      },
+    ] satisfies PostSummary[]);
+
+    const year2025Res = await harness.request("/api/posts/2025");
+    expect(year2025Res.status).toBe(200);
+    expect(await year2025Res.json()).toEqual([
+      {
+        issueNumber: 102,
+        title: "Second 2025 Post",
+        date: "2025-06-10",
+        year: "2025",
+        slug: "second-post",
+      },
+      {
+        issueNumber: 101,
+        title: "Hello Cloudflare & Workers",
+        date: "2025-05-01",
+        year: "2025",
+        slug: "hello-workers",
+      },
+    ] satisfies PostSummary[]);
+
+    for (const invalidYear of ["abcd", "202", "2024"]) {
+      const res = await harness.request(`/api/posts/${invalidYear}`);
+      expect(res.status, `year=${invalidYear}`).toBe(404);
+      expect(await res.json()).toEqual({ error: "Year archive not found" } satisfies ApiError);
+    }
+
+    const detailRes = await harness.request("/api/posts/2025/hello-workers");
+    expect(detailRes.status).toBe(200);
+    expect(await detailRes.json()).toEqual({
+      issueNumber: 101,
+      title: "Hello Cloudflare & Workers",
+      date: "2025-05-01",
+      year: "2025",
+      slug: "hello-workers",
+      body: "First post **body** with <!--more--> marker.",
+    } satisfies PostDetail);
+
+    const missingPost = await harness.request("/api/posts/2025/no-such-post");
+    expect(missingPost.status).toBe(404);
+    expect(await missingPost.json()).toEqual({ error: "Post not found" } satisfies ApiError);
+  });
+
+  it("returns 404 JSON (not HTML) for unknown /api routes across HTTP methods", async () => {
+    const harness = createTestHarness();
+
+    for (const [method, path] of [
+      ["GET", "/api/nonexistent"],
+      ["POST", "/api/nonexistent"],
+      ["DELETE", "/api"],
+    ] as const) {
+      const res = await harness.request(path, { method });
+      expect(res.status, `${method} ${path}`).toBe(404);
+      expect(res.headers.get("Content-Type")).toContain("application/json");
+      expect(await res.json()).toEqual({ error: "Not found" } satisfies ApiError);
+    }
+  });
+});
+
+describe("Comments read/write APIs and immediate cache invalidation", () => {
+  const initialIssue101Comments: readonly CommentItem[] = [
+    {
+      id: "legacy-0",
+      source: "legacy",
+      user: {
+        login: "legacy-alice",
+        avatarUrl: "https://secure.gravatar.com/avatar/alice?d=retro",
+        htmlUrl: "http://alice.example.com",
+      },
+      createdAt: "2025-05-01T12:00:00Z",
+      body: "Earliest legacy comment",
+    },
+    {
+      id: "github-9002",
+      source: "github",
+      user: {
+        login: "ghost",
+        avatarUrl: "https://avatars.githubusercontent.com/u/10137?v=4",
+        htmlUrl: "https://github.com/ghost",
+      },
+      createdAt: "2025-05-02T09:00:00Z",
+      body: "Comment from deleted user",
+    },
+    {
+      id: "github-9001",
+      source: "github",
+      user: {
+        login: "octocat",
+        avatarUrl: "https://avatars.githubusercontent.com/u/583231?v=4",
+        htmlUrl: "https://github.com/octocat",
+      },
+      createdAt: "2025-05-03T10:00:00Z",
+      body: "GitHub comment from octocat",
+    },
+  ];
+
+  it("returns merged ascending comments for a post issue and 404 for page, unknown, or non-numeric issue numbers", async () => {
+    const harness = createTestHarness();
+
+    const okRes = await harness.request("/api/comments/101");
+    expect(okRes.status).toBe(200);
+    expect(await okRes.json()).toEqual(initialIssue101Comments);
+
+    for (const invalidIssue of ["201", "9999", "abc", "0", "-1"]) {
+      const res = await harness.request(`/api/comments/${invalidIssue}`);
+      expect(res.status, `issueNumber=${invalidIssue}`).toBe(404);
+      expect(await res.json()).toEqual({ error: "Post not found" } satisfies ApiError);
+    }
+  });
+
+  it("enforces auth, payload validation, and immediate cache invalidation on POST /api/comments/:issueNumber", async () => {
+    const harness = createTestHarness();
+    const validSession = await encryptSessionToken(
+      "ghu_validUserToken",
+      TEST_SESSION_SECRET,
+      BASE_TIME_MS,
+    );
+    const sessionCookieHeader = `${SESSION_COOKIE_NAME}=${validSession}`;
+
+    // 404 for non-post issue (page issue #201)
+    const pagePostRes = await harness.request("/api/comments/201", {
+      method: "POST",
+      headers: {
+        Cookie: sessionCookieHeader,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ body: "Should fail on page" }),
+    });
+    expect(pagePostRes.status).toBe(404);
+
+    // 401 without cookie
+    const noCookieRes = await harness.request("/api/comments/101", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ body: "Unauthenticated" }),
+    });
+    expect(noCookieRes.status).toBe(401);
+    expect(noCookieRes.headers.getSetCookie()).toEqual([]);
+
+    // 401 + cleared cookie on tampered cookie
+    const tamperedCookieRes = await harness.request("/api/comments/101", {
+      method: "POST",
+      headers: {
+        Cookie: `${SESSION_COOKIE_NAME}=tampered_cookie_value`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ body: "Tampered" }),
+    });
+    expect(tamperedCookieRes.status).toBe(401);
+    expect(tamperedCookieRes.headers.getSetCookie()).toContain(
+      "comment_session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
+    );
+
+    // 400 on blank body and unknown extra JSON field
+    const blankBodyRes = await harness.request("/api/comments/101", {
+      method: "POST",
+      headers: {
+        Cookie: sessionCookieHeader,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ body: "   \n\t  " }),
+    });
+    expect(blankBodyRes.status).toBe(400);
+
+    const extraFieldRes = await harness.request("/api/comments/101", {
+      method: "POST",
+      headers: {
+        Cookie: sessionCookieHeader,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ body: "Valid text", extra: "forbidden" }),
+    });
+    expect(extraFieldRes.status).toBe(400);
+
+    const malformedJsonRes = await harness.request("/api/comments/101", {
+      method: "POST",
+      headers: {
+        Cookie: sessionCookieHeader,
+        "Content-Type": "application/json",
+      },
+      body: "{not-valid-json",
+    });
+    expect(malformedJsonRes.status).toBe(400);
+    expect(malformedJsonRes.headers.get("Cache-Control")).toBe("no-store");
+    expect(await malformedJsonRes.json()).toEqual({ error: expect.stringMatching(/.+/) });
+
+    // 401 + cleared cookie when GitHub rejects visitor access token
+    harness.github.createCommentStatus = 401;
+    const gh401Res = await harness.request("/api/comments/101", {
+      method: "POST",
+      headers: {
+        Cookie: sessionCookieHeader,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ body: "Token revoked" }),
+    });
+    expect(gh401Res.status).toBe(401);
+    expect(gh401Res.headers.getSetCookie()).toContain(
+      "comment_session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
+    );
+
+    // Warm the comments cache with GET, then POST a new comment and verify immediate cache invalidation!
+    harness.github.createCommentStatus = 201;
+    const beforeGet = await harness.request("/api/comments/101");
+    expect(beforeGet.status).toBe(200);
+    expect(await beforeGet.json()).toEqual(initialIssue101Comments);
+    expect(harness.github.commentsQueries).toBe(1);
+
+    // Second GET hits 60s TTL cache without querying GitHub again
+    const cachedGet = await harness.request("/api/comments/101");
+    expect(cachedGet.status).toBe(200);
+    expect(harness.github.commentsQueries).toBe(1);
+
+    const createRes = await harness.request("/api/comments/101", {
+      method: "POST",
+      headers: {
+        Cookie: sessionCookieHeader,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ body: "  Brand new comment!  " }),
+    });
+    expect(createRes.status).toBe(201);
+    const expectedCreated: CommentItem = {
+      id: "github-9100",
+      source: "github",
+      user: {
+        login: "commenter",
+        avatarUrl: "https://avatars.githubusercontent.com/u/42?v=4",
+        htmlUrl: "https://github.com/commenter",
+      },
+      createdAt: "2025-05-04T15:30:00Z",
+      body: "Brand new comment!",
+    };
+    expect(await createRes.json()).toEqual(expectedCreated);
+
+    // Immediately re-fetching at the exact same timestamp must bypass stale cache and see the new comment
+    const afterGet = await harness.request("/api/comments/101");
+    expect(afterGet.status).toBe(200);
+    expect(harness.github.commentsQueries).toBe(2);
+    expect(await afterGet.json()).toEqual([...initialIssue101Comments, expectedCreated]);
+  });
+});
+
+describe("GitHub App comment OAuth flow", () => {
+  it("validates return_to on login and completes full login -> callback -> me -> logout lifecycle", async () => {
+    const harness = createTestHarness();
+
+    // Missing and unsafe return_to values rejected with 400
+    for (const badPath of [
+      "/api/comments/auth/login",
+      "/api/comments/auth/login?return_to=//evil.com",
+      "/api/comments/auth/login?return_to=https://evil.com",
+      "/api/comments/auth/login?return_to=/%5Cevil",
+    ]) {
+      const badRes = await harness.request(badPath);
+      expect(badRes.status, badPath).toBe(400);
+      expect(await badRes.json()).toEqual({
+        error: "Invalid return_to parameter",
+      } satisfies ApiError);
+    }
+
+    // Valid login issues 302 to GitHub authorize without scope and sets hardened state cookie
+    const returnTo = "/2025/hello-workers?tab=comments#discussion";
+    const loginRes = await harness.request(
+      `/api/comments/auth/login?return_to=${encodeURIComponent(returnTo)}`,
+    );
+    expect(loginRes.status).toBe(302);
+    expect(loginRes.headers.get("Cache-Control")).toBe("no-store");
+
+    const authorizeLocation = loginRes.headers.get("Location");
+    expect(authorizeLocation).not.toBeNull();
+    const authorizeUrl = new URL(authorizeLocation ?? "");
+    expect(`${authorizeUrl.origin}${authorizeUrl.pathname}`).toBe(
+      "https://github.com/login/oauth/authorize",
+    );
+    expect(authorizeUrl.searchParams.get("client_id")).toBe(TEST_CLIENT_ID);
+    expect(authorizeUrl.searchParams.get("redirect_uri")).toBe(
+      `${SITE_ORIGIN}/api/comments/auth/callback`,
+    );
+    expect(authorizeUrl.searchParams.has("scope")).toBe(false);
+    const stateParam = authorizeUrl.searchParams.get("state");
+    expect(stateParam).toBeTruthy();
+
+    const loginCookies = loginRes.headers.getSetCookie();
+    expect(loginCookies.length).toBe(1);
+    const stateSetCookie = loginCookies[0] ?? "";
+    expect(stateSetCookie).toContain(`${OAUTH_STATE_COOKIE_NAME}=`);
+    expect(stateSetCookie).toContain("HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600");
+    const stateCookiePair = extractSetCookiePair(stateSetCookie);
+
+    // Callback with mismatched state returns 400 and clears state cookie
+    const mismatchRes = await harness.request(
+      `/api/comments/auth/callback?code=oauth-code-123&state=wrong-state`,
+      { headers: { Cookie: stateCookiePair } },
+    );
+    expect(mismatchRes.status).toBe(400);
+    expect(mismatchRes.headers.getSetCookie()).toContain(
+      "comment_oauth_state=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
+    );
+
+    // Valid callback redirects to returnTo, clears state cookie, and sets encrypted session cookie
+    const callbackRes = await harness.request(
+      `/api/comments/auth/callback?code=oauth-code-123&state=${encodeURIComponent(stateParam ?? "")}`,
+      { headers: { Cookie: stateCookiePair } },
+    );
+    expect(callbackRes.status).toBe(302);
+    expect(callbackRes.headers.get("Location")).toBe(returnTo);
+    expect(callbackRes.headers.get("Cache-Control")).toBe("no-store");
+    expect(harness.github.lastTokenExchangeBody).toEqual({
+      client_id: TEST_CLIENT_ID,
+      client_secret: TEST_CLIENT_SECRET,
+      code: "oauth-code-123",
+      redirect_uri: `${SITE_ORIGIN}/api/comments/auth/callback`,
+    });
+
+    const callbackCookies = callbackRes.headers.getSetCookie();
+    expect(callbackCookies).toContain(
+      "comment_oauth_state=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
+    );
+    const sessionSetCookie = callbackCookies.find((header) =>
+      header.startsWith(`${SESSION_COOKIE_NAME}=`),
+    );
+    expect(sessionSetCookie).toBeDefined();
+    expect(sessionSetCookie).toContain("HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=2592000");
+    const sessionCookiePair = extractSetCookiePair(sessionSetCookie ?? "");
+
+    // /me without cookie -> unauthenticated
+    const unauthMe = await harness.request("/api/comments/auth/me");
+    expect(unauthMe.status).toBe(200);
+    expect(await unauthMe.json()).toEqual({
+      authenticated: false,
+      user: null,
+    } satisfies AuthMeResponse);
+
+    // /me with tampered cookie -> unauthenticated + clears session cookie
+    const tamperedMe = await harness.request("/api/comments/auth/me", {
+      headers: { Cookie: `${SESSION_COOKIE_NAME}=invalid-tampered-cookie` },
+    });
+    expect(tamperedMe.status).toBe(200);
+    expect(await tamperedMe.json()).toEqual({
+      authenticated: false,
+      user: null,
+    } satisfies AuthMeResponse);
+    expect(tamperedMe.headers.getSetCookie()).toContain(
+      "comment_session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
+    );
+
+    // /me with valid session cookie -> authenticated
+    const authMe = await harness.request("/api/comments/auth/me", {
+      headers: { Cookie: sessionCookiePair },
+    });
+    expect(authMe.status).toBe(200);
+    expect(await authMe.json()).toEqual({
+      authenticated: true,
+      user: {
+        login: "commenter",
+        avatarUrl: "https://avatars.githubusercontent.com/u/42?v=4",
+        htmlUrl: "https://github.com/commenter",
+      },
+    } satisfies AuthMeResponse);
+
+    // /me on GitHub 500 -> 502 WITHOUT clearing session cookie
+    harness.github.userEndpointStatus = 500;
+    const gh500Me = await harness.request("/api/comments/auth/me", {
+      headers: { Cookie: sessionCookiePair },
+    });
+    expect(gh500Me.status).toBe(502);
+    expect(gh500Me.headers.getSetCookie()).toEqual([]);
+
+    // /me on GitHub 401 -> 200 unauthenticated + clears session cookie
+    harness.github.userEndpointStatus = 401;
+    const gh401Me = await harness.request("/api/comments/auth/me", {
+      headers: { Cookie: sessionCookiePair },
+    });
+    expect(gh401Me.status).toBe(200);
+    expect(await gh401Me.json()).toEqual({
+      authenticated: false,
+      user: null,
+    } satisfies AuthMeResponse);
+    expect(gh401Me.headers.getSetCookie()).toContain(
+      "comment_session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
+    );
+
+    // Logout -> 204 + clears session cookie
+    const logoutRes = await harness.request("/api/comments/auth/logout", { method: "POST" });
+    expect(logoutRes.status).toBe(204);
+    expect(logoutRes.headers.get("Cache-Control")).toBe("no-store");
+    expect(logoutRes.headers.getSetCookie()).toContain(
+      "comment_session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
+    );
+  });
+});
+
+describe("HTML shell document routes, feature isolation, and non-redirect invariants", () => {
+  it("renders metadata-injected HTML with real 200/404 status codes across home, year, post, page, and 404 routes", async () => {
+    const harness = createTestHarness();
+    const initialTransformCount = htmlRewriterHandle?.getTransformCount() ?? 0;
+
+    // GET /
+    const homeRes = await harness.request("/");
+    expect(homeRes.status).toBe(200);
+    expect(homeRes.headers.get("Content-Type")).toBe("text/html; charset=utf-8");
+    expect(homeRes.headers.get("Cache-Control")).toBe("no-cache");
+    const homeHtml = await homeRes.text();
+    expect(homeHtml).toContain(`<title>${SITE_TITLE}</title>`);
+    expect(homeHtml).toContain(`<link rel="canonical" href="${SITE_ORIGIN}" />`);
+    expect(homeHtml).toContain('<meta property="og:type" content="website" />');
+    if (htmlRewriterHandle?.isInstalled) {
+      expect(htmlRewriterHandle.getTransformCount()).toBeGreaterThan(initialTransformCount);
+    }
+
+    // GET /2025 (year with posts -> 200)
+    const year2025Res = await harness.request("/2025");
+    expect(year2025Res.status).toBe(200);
+    const year2025Html = await year2025Res.text();
+    expect(year2025Html).toContain(`<title>Posts in 2025 - ${SITE_TITLE}</title>`);
+    expect(year2025Html).toContain(`<link rel="canonical" href="${SITE_ORIGIN}/2025" />`);
+
+    // GET /2024 (year with zero posts -> real 404, no canonical/og:url)
+    const year2024Res = await harness.request("/2024");
+    expect(year2024Res.status).toBe(404);
+    expect(year2024Res.headers.get("Cache-Control")).toBe("no-store");
+    const year2024Html = await year2024Res.text();
+    expect(year2024Html).toContain(`<title>Not Found - ${SITE_TITLE}</title>`);
+    expect(year2024Html).not.toContain('rel="canonical"');
+    expect(year2024Html).not.toContain('property="og:url"');
+
+    // GET /2025/hello-workers (existing post -> 200 with escaped title, og:type="article", stripped description)
+    const postRes = await harness.request("/2025/hello-workers");
+    expect(postRes.status).toBe(200);
+    const postHtml = await postRes.text();
+    expect(postHtml).toContain(`<title>Hello Cloudflare &amp; Workers - ${SITE_TITLE}</title>`);
+    expect(postHtml).toContain('<meta property="og:type" content="article" />');
+    expect(postHtml).toContain(`<link rel="canonical" href="${SITE_ORIGIN}/2025/hello-workers" />`);
+    expect(postHtml).toContain(
+      '<meta name="description" content="First post body with marker." />',
+    );
+
+    // GET /2025/missing-slug -> real 404
+    const missingPostRes = await harness.request("/2025/missing-slug");
+    expect(missingPostRes.status).toBe(404);
+    expect(await missingPostRes.text()).toContain(`<title>Not Found - ${SITE_TITLE}</title>`);
+
+    // GET /about -> 200
+    const aboutRes = await harness.request("/about");
+    expect(aboutRes.status).toBe(200);
+    const aboutHtml = await aboutRes.text();
+    expect(aboutHtml).toContain(`<title>About - ${SITE_TITLE}</title>`);
+    expect(aboutHtml).toContain('<meta property="og:type" content="website" />');
+    expect(aboutHtml).toContain(`<link rel="canonical" href="${SITE_ORIGIN}/about" />`);
+
+    // GET /unknown-slug -> real 404
+    const unknownSlugRes = await harness.request("/unknown-slug");
+    expect(unknownSlugRes.status).toBe(404);
+    expect(await unknownSlugRes.text()).toContain(`<title>Not Found - ${SITE_TITLE}</title>`);
+  });
+
+  it("never issues 301/302 redirects on trailing slashes or alternate hostnames", async () => {
+    const harness = createTestHarness();
+
+    const trailingSlashPage = await harness.request("/about/");
+    expect(trailingSlashPage.status).toBe(404);
+    expect(trailingSlashPage.headers.get("Location")).toBeNull();
+    expect(await trailingSlashPage.text()).toContain(`<title>Not Found - ${SITE_TITLE}</title>`);
+
+    const trailingSlashPost = await harness.request("/2025/hello-workers/");
+    expect(trailingSlashPost.status).toBe(404);
+    expect(trailingSlashPost.headers.get("Location")).toBeNull();
+
+    const wwwHome = await harness.request("https://www.eaimty.com/");
+    expect(wwwHome.status).toBe(200);
+    expect(wwwHome.headers.get("Location")).toBeNull();
+    expect(await wwwHome.text()).toContain(`<link rel="canonical" href="${SITE_ORIGIN}" />`);
+
+    const wwwAbout = await harness.request("https://www.eaimty.com/about");
+    expect(wwwAbout.status).toBe(200);
+    expect(wwwAbout.headers.get("Location")).toBeNull();
+  });
+
+  it("isolates non-auth routes when SESSION_SECRET is empty while failing fast on comment auth endpoints", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const harness = createTestHarness({
+      SESSION_SECRET: "",
+    });
+
+    // Non-auth routes remain completely unaffected (no global env-validation blast radius).
+    const postsRes = await harness.request("/api/posts");
+    expect(postsRes.status).toBe(200);
+    expect(await postsRes.json()).toEqual([
+      {
+        issueNumber: 102,
+        title: "Second 2025 Post",
+        date: "2025-06-10",
+        year: "2025",
+        slug: "second-post",
+      },
+      {
+        issueNumber: 101,
+        title: "Hello Cloudflare & Workers",
+        date: "2025-05-01",
+        year: "2025",
+        slug: "hello-workers",
+      },
+      {
+        issueNumber: 100,
+        title: "Archive 2023 Post",
+        date: "2023-11-20",
+        year: "2023",
+        slug: "archive-2023",
+      },
+    ] satisfies PostSummary[]);
+
+    const rssRes = await harness.request("/rss.xml");
+    expect(rssRes.status).toBe(200);
+    expect(await rssRes.text()).toContain(`<link>${SITE_ORIGIN}/2025/second-post</link>`);
+
+    const acmeRes = await harness.request("/.well-known/acme-challenge/acme-token-xyz");
+    expect(acmeRes.status).toBe(200);
+    expect(await acmeRes.text()).toBe("acme-token-xyz.thumbprint-value");
+
+    const homeRes = await harness.request("/");
+    expect(homeRes.status).toBe(200);
+
+    // Comment auth endpoints that require SESSION_SECRET fail fast cleanly with 500 JSON.
+    const loginRes = await harness.request("/api/comments/auth/login?return_to=%2F");
+    expect(loginRes.status).toBe(500);
+    expect(loginRes.headers.get("Cache-Control")).toBe("no-store");
+    expect(await loginRes.json()).toEqual({ error: "Internal server error" } satisfies ApiError);
+
+    const encryptedStateCookie = await encryptOAuthStateCookie(
+      "state-token",
+      "/",
+      TEST_SESSION_SECRET,
+      BASE_TIME_MS,
+    );
+    const callbackRes = await harness.request(
+      "/api/comments/auth/callback?code=oauth-code&state=state-token",
+      { headers: { Cookie: `${OAUTH_STATE_COOKIE_NAME}=${encryptedStateCookie}` } },
+    );
+    expect(callbackRes.status).toBe(500);
+    expect(callbackRes.headers.get("Cache-Control")).toBe("no-store");
+    expect(await callbackRes.json()).toEqual({ error: "Internal server error" } satisfies ApiError);
+
+    const encryptedSessionCookie = await encryptSessionToken(
+      "ghu_token",
+      TEST_SESSION_SECRET,
+      BASE_TIME_MS,
+    );
+    const meRes = await harness.request("/api/comments/auth/me", {
+      headers: { Cookie: `${SESSION_COOKIE_NAME}=${encryptedSessionCookie}` },
+    });
+    expect(meRes.status).toBe(500);
+    expect(meRes.headers.get("Cache-Control")).toBe("no-store");
+    expect(await meRes.json()).toEqual({ error: "Internal server error" } satisfies ApiError);
+
+    const postCommentRes = await harness.request("/api/comments/101", {
+      method: "POST",
+      headers: {
+        Cookie: `${SESSION_COOKIE_NAME}=${encryptedSessionCookie}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ body: "Comment attempt" }),
+    });
+    expect(postCommentRes.status).toBe(500);
+    expect(postCommentRes.headers.get("Cache-Control")).toBe("no-store");
+    expect(await postCommentRes.json()).toEqual({
+      error: "Internal server error",
+    } satisfies ApiError);
+
+    expect(errorSpy).toHaveBeenCalledTimes(4);
+  });
+
+  it("returns 500 JSON for /api/* and 500 text/plain for non-API routes on unhandled errors without leaking secrets", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const secretToken = "ghp_DO_NOT_LEAK_ON_500";
+    const failingAssets: Fetcher = {
+      async fetch(): Promise<Response> {
+        return new Response("Assets unavailable", { status: 500 });
+      },
+      connect(): never {
+        throw new Error("connect not implemented in failing ASSETS stub");
+      },
+    };
+    const harness = createTestHarness({
+      GITHUB_TOKEN: secretToken,
+      ASSETS: failingAssets,
+    });
+    harness.github.postsEndpointStatus = 500;
+
+    const apiErrorRes = await harness.request("/api/posts");
+    expect(apiErrorRes.status).toBe(500);
+    expect(apiErrorRes.headers.get("Content-Type")).toContain("application/json");
+    expect(apiErrorRes.headers.get("Cache-Control")).toBe("no-store");
+    expect(await apiErrorRes.json()).toEqual({ error: "Internal server error" } satisfies ApiError);
+
+    const htmlErrorRes = await harness.request("/");
+    expect(htmlErrorRes.status).toBe(500);
+    expect(htmlErrorRes.headers.get("Content-Type")).toBe("text/plain; charset=utf-8");
+    expect(htmlErrorRes.headers.get("Cache-Control")).toBe("no-store");
+    const textBody = await htmlErrorRes.text();
+    expect(textBody).toBe("Internal server error");
+    expect(textBody).not.toContain(secretToken);
+    expect(errorSpy).toHaveBeenCalledTimes(2);
+    for (const [logged] of errorSpy.mock.calls) {
+      expect(String(logged)).not.toContain(secretToken);
+    }
+  });
+});
