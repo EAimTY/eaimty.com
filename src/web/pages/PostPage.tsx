@@ -1,11 +1,12 @@
 import { useLocation, useParams } from "@solidjs/router";
 import { createMemo, Loading, Show } from "solid-js";
-import { isValidSlug, isValidYear, postPath, SITE_TITLE, yearPath } from "../../shared/site.ts";
+import { isValidSlug, isValidYear, postPath, yearPath } from "../../shared/site.ts";
 import { postQuery } from "../api.ts";
 import { CommentsSection } from "../components/CommentsSection.tsx";
 import { DocumentTitle } from "../components/DocumentTitle.tsx";
 import { LoadingIndicator } from "../components/LoadingIndicator.tsx";
 import { MarkdownView } from "../components/MarkdownView.tsx";
+import { getSiteTitle } from "../site.ts";
 import { NotFoundPage } from "./NotFoundPage.tsx";
 
 interface ValidatedPostParams {
@@ -24,7 +25,7 @@ function PostDetailView(props: ValidatedPostParams) {
       <Show fallback={<NotFoundPage />} when={post()}>
         {(entry) => (
           <>
-            <DocumentTitle title={`${entry().title} - ${SITE_TITLE}`} />
+            <DocumentTitle title={`${entry().title} - ${getSiteTitle()}`} />
             <article class="space-y-6">
               <header class="border-b border-border-strong pb-4 space-y-2.5">
                 <h1 class="font-mono text-xl font-bold leading-snug tracking-tight text-ink-bright sm:text-2xl">

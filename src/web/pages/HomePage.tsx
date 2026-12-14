@@ -1,9 +1,9 @@
 import { createMemo, Loading } from "solid-js";
-import { SITE_TITLE } from "../../shared/site.ts";
 import { postsQuery } from "../api.ts";
 import { DocumentTitle } from "../components/DocumentTitle.tsx";
 import { LoadingIndicator } from "../components/LoadingIndicator.tsx";
 import { PostList } from "../components/PostList.tsx";
+import { getSiteTitle } from "../site.ts";
 
 function HomePostsContent() {
   const posts = createMemo(() => postsQuery());
@@ -24,7 +24,7 @@ function HomePostsContent() {
 export function HomePage() {
   return (
     <>
-      <DocumentTitle title={SITE_TITLE} />
+      <DocumentTitle title={getSiteTitle()} />
       <Loading fallback={<LoadingIndicator isInline={false} message="Loading..." />}>
         <HomePostsContent />
       </Loading>

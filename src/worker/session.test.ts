@@ -6,7 +6,6 @@
  * - Per-encryption random IV uniqueness and versioned wire-format tampering (version byte, IV, ciphertext, auth tag, truncation, malformed base64url, oversized token, wrong secret).
  * - Cross-cookie replay isolation between `comment_session` and `comment_oauth_state` via distinct AEAD AAD.
  * - Exact expiration boundary enforcement (`nowMs < expiresAt`).
- * - Lazy `SESSION_SECRET < 32` fail-fast enforcement without leaking secret material.
  * - Open-redirect and header-injection protection in `isSafeRelativeReturnPath`.
  * - Constant-time UTF-8 equality in `isConstantTimeEqual`.
  * - Cookie serialization, clearing, and parsing contracts.
@@ -177,55 +176,6 @@ describe("session and OAuth state cookie encryption", () => {
     );
     expect(await decryptOAuthStateCookie(stateCookie, TEST_SECRET, stateExpiresAt)).toBeNull();
   });
-
-  it("fails fast when SESSION_SECRET is shorter than 32 characters without leaking the secret", async () => {
-    const shortSecret = "short-secret-DO-NOT-LEAK-123456";
-    expect(shortSecret.length).toBe(31);
-
-    const exactLengthSecret = "exact-32-byte-secret-0123456789a";
-    expect(exactLengthSecret.length).toBe(32);
-
-    const validSessionCookie = await encryptSessionToken(
-      "ghu_valid",
-      exactLengthSecret,
-      BASE_TIME_MS,
-    );
-    expect(await decryptSessionToken(validSessionCookie, exactLengthSecret, BASE_TIME_MS)).toEqual({
-      accessToken: "ghu_valid",
-      issuedAt: BASE_TIME_MS,
-      expiresAt: BASE_TIME_MS + SESSION_MAX_AGE_SECONDS * 1000,
-    });
-
-    const validOAuthCookie = await encryptOAuthStateCookie(
-      "state-valid",
-      "/",
-      exactLengthSecret,
-      BASE_TIME_MS,
-    );
-
-    const operations: readonly (() => Promise<unknown>)[] = [
-      () => encryptSessionToken("ghu_token", "", BASE_TIME_MS),
-      () => encryptSessionToken("ghu_token", shortSecret, BASE_TIME_MS),
-      () => encryptOAuthStateCookie("state-1", "/", shortSecret, BASE_TIME_MS),
-      () => decryptSessionToken(validSessionCookie, shortSecret, BASE_TIME_MS),
-      () => decryptOAuthStateCookie(validOAuthCookie, shortSecret, BASE_TIME_MS),
-    ];
-
-    for (const operation of operations) {
-      let caught: unknown;
-      try {
-        await operation();
-      } catch (err) {
-        caught = err;
-      }
-
-      expect(caught).toBeInstanceOf(Error);
-      if (caught instanceof Error) {
-        expect(caught.message).toBe("SESSION_SECRET must be at least 32 characters");
-        expect(caught.message).not.toContain(shortSecret);
-      }
-    }
-  });
 });
 
 describe("isSafeRelativeReturnPath", () => {
@@ -243,7 +193,7 @@ describe("isSafeRelativeReturnPath", () => {
       "//evil.com",
       "//evil.com/path",
       "https://evil.com",
-      "http://eaimty.com/2025/slug",
+      "http://blog.example.com/2025/slug",
       "/\\evil",
       "/2025/slug\\..\\admin",
       "/2025/slug\r\nSet-Cookie: evil=1",

@@ -2,7 +2,7 @@
  * Cloudflare Edge Cache helpers implementing stale-while-revalidate (SWR), strict TTL caching, and per-isolate in-flight Promise deduplication.
  *
  * # Contracts
- * - All cache keys live under the internal namespace `https://cache.eaimty.internal/v1/...` with independent keys for posts, pages, RSS XML, and per-issue comments.
+ * - All cache keys live under the internal namespace `https://cache.blog.internal/v1/...` with independent keys for posts, pages, RSS XML (keyed by repository and site metadata), and per-issue comments.
  * - Cached responses store their write timestamp in `X-Cached-At` (epoch milliseconds) and set `Cache-Control: public, max-age=...` to the full retention window (`ttlSeconds + staleWindowSeconds` for SWR, `ttlSeconds` for strict TTL).
  * - Entry age is clamped via `Math.max(0, nowMs - cachedAtMs)` so minor multi-POP clock skew treats a newly written entry as fresh instead of triggering an unnecessary re-fetch.
  * - Fresh hits (`ageMs < ttlSeconds * 1000`) return immediately without calling `fetcher`.
@@ -22,8 +22,9 @@
  * - Transient edge cache read/write errors are logged as structured JSON and fall back gracefully to live fetch results.
  */
 
-const CACHE_KEY_ORIGIN = "https://cache.eaimty.internal/v1";
-const UNSIGNED_INTEGER_PATTERN = /^\d+$/;
+import type { RssSiteConfig } from "./rss.ts";
+
+const CACHE_KEY_ORIGIN = "https://cache.blog.internal/v1";
 
 export const CONTENT_CACHE_TTL_SECONDS = 300;
 export const CONTENT_CACHE_STALE_WINDOW_SECONDS = 3600;
@@ -93,8 +94,16 @@ export function pagesCacheKey(repo: string): string {
   return `${CACHE_KEY_ORIGIN}/repos/${encodeURIComponent(repo)}/pages`;
 }
 
-export function rssCacheKey(repo: string): string {
-  return `${CACHE_KEY_ORIGIN}/repos/${encodeURIComponent(repo)}/rss`;
+export function rssCacheKey(
+  repo: string,
+  site: Pick<RssSiteConfig, "origin" | "title" | "description">,
+): string {
+  const params = new URLSearchParams({
+    origin: site.origin,
+    title: site.title,
+    description: site.description,
+  });
+  return `${CACHE_KEY_ORIGIN}/repos/${encodeURIComponent(repo)}/rss?${params.toString()}`;
 }
 
 export function commentsCacheKey(repo: string, issueNumber: number): string {
@@ -125,14 +134,6 @@ function cancelResponseBody(response: Response): void {
   if (response.body !== null) {
     void response.body.cancel().catch(() => undefined);
   }
-}
-
-function parseCachedAtMs(headerValue: string | null): number | null {
-  if (headerValue === null || !UNSIGNED_INTEGER_PATTERN.test(headerValue)) {
-    return null;
-  }
-  const parsed = Number(headerValue);
-  return Number.isSafeInteger(parsed) ? parsed : null;
 }
 
 /**
@@ -229,27 +230,13 @@ async function readCachedEntry<T>(
     return { state: "miss" };
   }
 
-  if (!cachedResponse.ok) {
+  const cachedAtHeader = cachedResponse.headers.get(CACHED_AT_HEADER);
+  if (cachedAtHeader === null) {
     cancelResponseBody(cachedResponse);
-    logCacheError(
-      "cache_entry_corrupt",
-      cacheKey,
-      new Error(`Unexpected cached response status ${cachedResponse.status}`),
-    );
     return { state: "miss" };
   }
 
-  const cachedAtMs = parseCachedAtMs(cachedResponse.headers.get(CACHED_AT_HEADER));
-  if (cachedAtMs === null) {
-    cancelResponseBody(cachedResponse);
-    logCacheError(
-      "cache_entry_corrupt",
-      cacheKey,
-      new Error(`Missing or invalid ${CACHED_AT_HEADER} header`),
-    );
-    return { state: "miss" };
-  }
-
+  const cachedAtMs = Number(cachedAtHeader);
   const ageMs = Math.max(0, nowMs - cachedAtMs);
   const ttlMs = ttlSeconds * 1000;
   const maxRetentionMs = (ttlSeconds + staleWindowSeconds) * 1000;

@@ -3,7 +3,7 @@
  *
  * # Contracts
  * - `installTestHtmlRewriter()` installs `TestHtmlRewriter` on `globalThis.HTMLRewriter` only when `typeof HTMLRewriter !== "function"`, leaving native runtimes untouched.
- * - Supports the exact element selectors and mutations used by `src/worker/html.ts` (`title` via `setInnerContent`, `meta[name="description"]` via `setAttribute("content", ...)`, and `head` via `append(..., { html: true })`) with HTML text/attribute escaping matching Workers `HTMLRewriter`.
+ * - Supports the exact element selectors and mutations used by `src/worker/html.ts` (`html` via `setAttribute("lang", ...)`, `title` via `setInnerContent`, `meta[name="description"]` via `setAttribute("content", ...)`, and `head` via `append(..., { html: true })`) with HTML text/attribute escaping matching Workers `HTMLRewriter`.
  * - Tracks `transform()` invocations on the installed harness and restores `globalThis.HTMLRewriter` cleanly via `handle.restore()`.
  */
 
@@ -87,6 +87,30 @@ async function applySelectorRewrite(
   selector: string,
   handler: (element: Element) => void | Promise<void>,
 ): Promise<string> {
+  if (selector === "html") {
+    let nextLang: string | null = null;
+    const element = createRewriteElement("html", {
+      onSetInnerContent() {},
+      onSetAttribute(name, value) {
+        if (name.toLowerCase() === "lang") {
+          nextLang = escapeHtmlAttribute(value);
+        }
+      },
+      onAppend() {},
+    });
+    await handler(element);
+    if (nextLang === null) {
+      return html;
+    }
+    const replacement = nextLang;
+    return html.replace(/<html\b([^>]*)>/i, (_fullMatch, rawAttributes: string) => {
+      if (/\blang=(["'])[\s\S]*?\1/i.test(rawAttributes)) {
+        return `<html${rawAttributes.replace(/\blang=(["'])[\s\S]*?\1/i, () => `lang="${replacement}"`)}>`;
+      }
+      return `<html${rawAttributes} lang="${replacement}">`;
+    });
+  }
+
   if (selector === "title") {
     let nextContent: string | null = null;
     const element = createRewriteElement("title", {

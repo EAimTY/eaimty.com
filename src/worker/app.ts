@@ -2,7 +2,7 @@
  * Cloudflare Worker Hono application providing the blog JSON API, GitHub App comment OAuth flow, RSS 2.0 feed, authenticated ACME v2 DNS-01 certificate issuance endpoint, and metadata-injected SPA HTML shell routing.
  *
  * # Routing & Priority Invariants
- * - Strictly zero domain redirects (never redirects `www.eaimty.com` or any other host) and strictly zero trailing-slash normalization redirects.
+ * - Strictly zero domain redirects (never redirects `www` or any other host) and strictly zero trailing-slash normalization redirects.
  * - Routes execute in deterministic priority order:
  *   1. `GET /rss.xml`
  *   2. `GET /api/pages`, `GET /api/pages/:slug`
@@ -16,12 +16,12 @@
  *
  * # Trust Boundaries
  * - Validated at external HTTP/upstream boundaries: route parameters (`isValidYear`, `isValidSlug`, `isValidPageSlug`, `parsePositiveInteger`), `GET /api/comments/auth/login` query (`return_to` via `isSafeRelativeReturnPath`), `POST /api/comments/:issueNumber` JSON body (`CreateCommentRequestSchema`), `POST /api/acme` `Authorization: Bearer` header and repeated `domain` query parameters (`verifyAcmeBearerAuth`, `parseAcmeDomainsQuery`), pre-AEAD cookies (`session.ts`), external GitHub API wire responses and human-edited GitHub Issue frontmatter (`github.ts`), and external ACME CA / Cloudflare DNS API wire responses (`acme.ts`).
- * - Trusted internally without runtime re-validation: operator-configured `Cloudflare.Env` bindings (typed at compile time; feature-specific invariants are enforced lazily so unrelated routes stay isolated — `SESSION_SECRET` minimum length in `session.ts`, `GITHUB_REPO` splitting in `github.ts`, and `ACME_API_TOKEN`, `ACME_DIRECTORY_URL`, `ACME_ACCOUNT_PRIVATE_KEY`, `CLOUDFLARE_ZONE_ID`, `CLOUDFLARE_DNS_API_TOKEN` in `acme.ts`), self-written `caches.default` entries under `CACHE_KEY_ORIGIN`, and post-AEAD authenticated cookie payloads.
+ * - Trusted internally without runtime re-validation: operator-configured `Cloudflare.Env` bindings (typed at compile time; vars and secrets are consumed directly while only structural parsing strictly required to consume a value runs lazily inside its feature — `GITHUB_REPO` splitting in `github.ts` and `ACME_ACCOUNT_PRIVATE_KEY` PKCS#8 PEM import in `acme-crypto.ts`), self-written `caches.default` entries under `CACHE_KEY_ORIGIN`, and post-AEAD authenticated cookie payloads.
  *
  * # Caching & Auth Invariants
  * - `posts`, `pages`, and `rss.xml` use independent SWR edge caches (300s TTL, 3600s stale window); when `rss.xml` refreshes, it fetches fresh posts directly from GitHub via `refreshJsonWithSwr` (coalesced on `postsCacheKey` and updating the posts cache) so stale posts are never re-stamped as fresh XML. Per-issue comments use a strict 60s edge cache TTL invalidated immediately upon `POST /api/comments/:issueNumber`.
  * - `POST /api/acme` authenticates callers with constant-time Bearer token verification (`verifyAcmeBearerAuth`) before query parsing, always sets `Cache-Control: no-store` on every response path, and is never cached.
- * - OAuth login fixes `redirect_uri` to `https://eaimty.com/api/comments/auth/callback`, omits `scope`, validates `return_to` once via `isSafeRelativeReturnPath`, and binds state in an AES-256-GCM encrypted `comment_oauth_state` cookie.
+ * - OAuth login derives `redirect_uri` from `SITE_DOMAIN` (`https://<SITE_DOMAIN>/api/comments/auth/callback`), omits `scope`, validates `return_to` once via `isSafeRelativeReturnPath`, and binds state in an AES-256-GCM encrypted `comment_oauth_state` cookie.
  * - OAuth callback always clears `comment_oauth_state`, verifies `state` in constant time, exchanges the code, and sets an encrypted `comment_session` cookie with `Cache-Control: no-store`.
  * - Unhandled errors log structured JSON (`event`, `path`, `errorName`, `message`) without leaking secrets, returning 500 JSON for `/api/*` and 500 `text/plain` for non-API requests.
  */
@@ -45,7 +45,6 @@ import {
   type PostDetail,
   type PostSummary,
   parsePositiveInteger,
-  SITE_ORIGIN,
 } from "../shared/index.ts";
 import {
   AcmeUpstreamError,
@@ -89,9 +88,10 @@ import {
   buildPageMeta,
   buildPostMeta,
   buildYearMeta,
+  type HtmlSiteConfig,
   renderHtmlShell,
 } from "./html.ts";
-import { renderRssFeed } from "./rss.ts";
+import { type RssSiteConfig, renderRssFeed } from "./rss.ts";
 import {
   buildClearCookieHeader,
   buildSetCookieHeader,
@@ -110,10 +110,29 @@ import {
 } from "./session.ts";
 
 const GITHUB_OAUTH_AUTHORIZE_URL = "https://github.com/login/oauth/authorize";
-const OAUTH_CALLBACK_URL = `${SITE_ORIGIN}/api/comments/auth/callback`;
+const OAUTH_CALLBACK_PATH = "/api/comments/auth/callback";
 const OAuthLoginQuerySchema = valibot.object({
   return_to: valibot.pipe(valibot.string(), valibot.check(isSafeRelativeReturnPath)),
 });
+
+function getSiteOrigin(env: Cloudflare.Env): string {
+  return `https://${env.SITE_DOMAIN}`;
+}
+
+function getRssSiteConfig(env: Cloudflare.Env): RssSiteConfig {
+  return {
+    origin: getSiteOrigin(env),
+    title: env.SITE_TITLE,
+    description: env.SITE_DESCRIPTION,
+  };
+}
+
+function getHtmlSiteConfig(env: Cloudflare.Env): HtmlSiteConfig {
+  return {
+    ...getRssSiteConfig(env),
+    lang: env.SITE_LANG,
+  };
+}
 
 export interface WorkerEnv {
   Bindings: Cloudflare.Env;
@@ -298,17 +317,18 @@ export function createWorkerApp(dependencies?: Partial<WorkerDependencies>) {
       })
       // 1. RSS 2.0 feed
       .get("/rss.xml", async (ctx) => {
+        const site = getRssSiteConfig(ctx.env);
         const waitUntil = getWaitUntil(ctx);
         const xml = await readOrFetchTextWithSwr({
           cache: getCache(),
-          cacheKey: rssCacheKey(ctx.env.GITHUB_REPO),
+          cacheKey: rssCacheKey(ctx.env.GITHUB_REPO, site),
           ttlSeconds: CONTENT_CACHE_TTL_SECONDS,
           staleWindowSeconds: CONTENT_CACHE_STALE_WINDOW_SECONDS,
           waitUntil,
           contentType: "application/rss+xml; charset=utf-8",
           fetcher: async () => {
             const posts = await refreshPosts(ctx.env);
-            return renderRssFeed(posts);
+            return renderRssFeed(posts, site);
           },
           now: resolvedDependencies.now,
           inFlight: resolvedDependencies.inFlight,
@@ -396,6 +416,7 @@ export function createWorkerApp(dependencies?: Partial<WorkerDependencies>) {
         }),
         async (ctx) => {
           const { return_to: returnTo } = ctx.req.valid("query");
+          const oauthCallbackUrl = `${getSiteOrigin(ctx.env)}${OAUTH_CALLBACK_PATH}`;
           const state = generateOAuthState();
           const encryptedStateCookie = await encryptOAuthStateCookie(
             state,
@@ -406,7 +427,7 @@ export function createWorkerApp(dependencies?: Partial<WorkerDependencies>) {
 
           const authorizeUrl = new URL(GITHUB_OAUTH_AUTHORIZE_URL);
           authorizeUrl.searchParams.set("client_id", ctx.env.GITHUB_APP_CLIENT_ID);
-          authorizeUrl.searchParams.set("redirect_uri", OAUTH_CALLBACK_URL);
+          authorizeUrl.searchParams.set("redirect_uri", oauthCallbackUrl);
           authorizeUrl.searchParams.set("state", state);
 
           ctx.header("Cache-Control", "no-store");
@@ -450,12 +471,13 @@ export function createWorkerApp(dependencies?: Partial<WorkerDependencies>) {
           return ctx.json({ error: "Invalid or expired OAuth state" } satisfies ApiError, 400);
         }
 
+        const oauthCallbackUrl = `${getSiteOrigin(ctx.env)}${OAUTH_CALLBACK_PATH}`;
         let accessToken: string;
         try {
           accessToken = await exchangeOAuthCode(
             ctx.env,
             code,
-            OAUTH_CALLBACK_URL,
+            oauthCallbackUrl,
             resolvedDependencies.fetchFn,
           );
         } catch (error) {
@@ -512,6 +534,7 @@ export function createWorkerApp(dependencies?: Partial<WorkerDependencies>) {
 
         const userResult = await fetchGitHubUser(
           sessionPayload.accessToken,
+          ctx.env.SITE_DOMAIN,
           resolvedDependencies.fetchFn,
         );
         if (userResult.ok) {
@@ -669,7 +692,7 @@ export function createWorkerApp(dependencies?: Partial<WorkerDependencies>) {
           return ctx.json({ error: "Unauthorized" } satisfies ApiError, 401);
         }
 
-        const parsedDomains = parseAcmeDomainsQuery(new URL(ctx.req.url));
+        const parsedDomains = parseAcmeDomainsQuery(new URL(ctx.req.url), ctx.env.ACME_ROOT_DOMAIN);
         if (!parsedDomains.ok) {
           return ctx.json({ error: parsedDomains.error } satisfies ApiError, 400);
         }
@@ -696,25 +719,30 @@ export function createWorkerApp(dependencies?: Partial<WorkerDependencies>) {
       .all("/api", (ctx) => ctx.json({ error: "Not found" } satisfies ApiError, 404))
       .all("/api/*", (ctx) => ctx.json({ error: "Not found" } satisfies ApiError, 404))
       // 15. Home HTML shell
-      .get("/", (ctx) => renderHtmlShell(ctx.env.ASSETS, buildHomeMeta()))
+      .get("/", (ctx) => {
+        const site = getHtmlSiteConfig(ctx.env);
+        return renderHtmlShell(ctx.env.ASSETS, site, buildHomeMeta(site));
+      })
       // 16. Post detail HTML shell
       .get("/:year/:slug", async (ctx) => {
+        const site = getHtmlSiteConfig(ctx.env);
         const year = ctx.req.param("year");
         const slug = ctx.req.param("slug");
         if (!isValidYear(year) || !isValidSlug(slug)) {
-          return renderHtmlShell(ctx.env.ASSETS, buildNotFoundMeta());
+          return renderHtmlShell(ctx.env.ASSETS, site, buildNotFoundMeta(site));
         }
 
         const posts = await loadPosts(ctx.env, getWaitUntil(ctx));
         const post = posts.find((entry) => entry.year === year && entry.slug === slug);
         if (post === undefined) {
-          return renderHtmlShell(ctx.env.ASSETS, buildNotFoundMeta());
+          return renderHtmlShell(ctx.env.ASSETS, site, buildNotFoundMeta(site));
         }
 
-        return renderHtmlShell(ctx.env.ASSETS, buildPostMeta(post));
+        return renderHtmlShell(ctx.env.ASSETS, site, buildPostMeta(post, site));
       })
       // 17. Year archive or standalone page HTML shell
       .get("/:segment", async (ctx) => {
+        const site = getHtmlSiteConfig(ctx.env);
         const segment = ctx.req.param("segment");
 
         if (isValidYear(segment)) {
@@ -722,7 +750,8 @@ export function createWorkerApp(dependencies?: Partial<WorkerDependencies>) {
           const hasPostsInYear = posts.some((entry) => entry.year === segment);
           return renderHtmlShell(
             ctx.env.ASSETS,
-            hasPostsInYear ? buildYearMeta(segment) : buildNotFoundMeta(),
+            site,
+            hasPostsInYear ? buildYearMeta(segment, site) : buildNotFoundMeta(site),
           );
         }
 
@@ -731,14 +760,18 @@ export function createWorkerApp(dependencies?: Partial<WorkerDependencies>) {
           const page = pages.find((entry) => entry.slug === segment);
           return renderHtmlShell(
             ctx.env.ASSETS,
-            page !== undefined ? buildPageMeta(page) : buildNotFoundMeta(),
+            site,
+            page !== undefined ? buildPageMeta(page, site) : buildNotFoundMeta(site),
           );
         }
 
-        return renderHtmlShell(ctx.env.ASSETS, buildNotFoundMeta());
+        return renderHtmlShell(ctx.env.ASSETS, site, buildNotFoundMeta(site));
       })
       // 18. Fallback HTML 404 shell
-      .all("*", (ctx) => renderHtmlShell(ctx.env.ASSETS, buildNotFoundMeta()))
+      .all("*", (ctx) => {
+        const site = getHtmlSiteConfig(ctx.env);
+        return renderHtmlShell(ctx.env.ASSETS, site, buildNotFoundMeta(site));
+      })
   );
 }
 

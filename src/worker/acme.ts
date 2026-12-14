@@ -1,11 +1,11 @@
 /**
- * ACME v2 (RFC 8555) certificate issuance client over DNS-01 using the Cloudflare DNS API, together with constant-time Bearer token verification and domain query validation restricted to `eaimty.com`.
+ * ACME v2 (RFC 8555) certificate issuance client over DNS-01 using the Cloudflare DNS API, together with constant-time Bearer token verification and domain query validation restricted to the configured `ACME_ROOT_DOMAIN` binding.
  *
  * # Protocol Contracts
- * - `verifyAcmeBearerAuth` enforces a lazy fail-fast minimum length (>= 32 characters) on the operator-configured `ACME_API_TOKEN`, requires an exact `"Bearer "` prefix followed by a single non-empty non-whitespace token, and compares tokens in constant time via `isConstantTimeEqual`.
- * - `parseAcmeDomainsQuery` accepts only repeated `domain` query parameters (rejecting any unknown parameter key, empty values, comma-delimited lists, duplicates after ASCII lowercasing, labels outside RFC 1123 LDH syntax, base domains longer than 237 characters so `_acme-challenge.<baseDomain>` stays within the 253-character RFC 1035 DNS name limit, and any domain outside `eaimty.com` or `*.eaimty.com` / subdomains thereof) with no artificial upper bound on domain count.
+ * - `verifyAcmeBearerAuth` requires an exact `"Bearer "` prefix followed by a single non-empty non-whitespace token and compares it against the operator-configured `ACME_API_TOKEN` in constant time via `isConstantTimeEqual`.
+ * - `parseAcmeDomainsQuery` accepts only repeated `domain` query parameters (rejecting any unknown parameter key, empty values, comma-delimited lists, duplicates after ASCII lowercasing, labels outside RFC 1123 LDH syntax, base domains longer than 237 characters so `_acme-challenge.<baseDomain>` stays within the 253-character RFC 1035 DNS name limit, and any domain outside the configured `ACME_ROOT_DOMAIN` or `*.<ACME_ROOT_DOMAIN>` / subdomains thereof) with no artificial upper bound on domain count.
  * - `issueAcmeCertificate` runs the full RFC 8555 DNS-01 lifecycle using ECDSA P-384 (`ES384`) from `acme-crypto.ts`:
- *   1. Lazily validates `Cloudflare.Env` bindings (`ACME_DIRECTORY_URL`, `CLOUDFLARE_ZONE_ID`, `CLOUDFLARE_DNS_API_TOKEN`, `ACME_ACCOUNT_PRIVATE_KEY`) and non-empty `domains`.
+ *   1. Imports `env.ACME_ACCOUNT_PRIVATE_KEY` via `importAcmeAccountKey` and trusts the remaining `Cloudflare.Env` bindings (`ACME_DIRECTORY_URL`, `ACME_ROOT_DOMAIN`, `CLOUDFLARE_ZONE_ID`, `CLOUDFLARE_DNS_API_TOKEN`) and already-validated `domains` directly, using `env.ACME_ROOT_DOMAIN` as the outbound ACME `User-Agent`.
  *   2. Discovers `newNonce`, `newAccount`, and `newOrder` via `GET ACME_DIRECTORY_URL`.
  *   3. Executes all ACME JWS `POST` requests strictly sequentially so `Replay-Nonce` headers chain cleanly across requests without races, fetching `HEAD newNonce` whenever no cached nonce is available and automatically retrying up to 2 times on HTTP 400 `urn:ietf:params:acme:error:badNonce`.
  *   4. Registers or looks up the ACME account (`POST newAccount` with `jwk`), creates the order (`POST newOrder` with `kid`), reconciles `order.identifiers` strictly against the requested `domains` set, rejects pre-finalization `"valid"` / `"processing"` / `"invalid"` orders and `"pending"` orders with no authorizations, fetches every deduplicated authorization sequentially, reconstructs each authorization's effective domain per RFC 8555 §7.1.4 (including `wildcard: true`) and enforces both zone scope and exact requested-domain membership before touching Cloudflare DNS, creates deduplicated Cloudflare `_acme-challenge.<baseDomain>` TXT records (`ttl: 60`) per distinct `(baseDomain, txtValue)` pair for pending `dns-01` challenges, sleeps `propagationDelayMs` once if any challenges were pending, triggers deduplicated pending challenges sequentially with `"{}"`, and polls `orderUrl` until `"ready"` (clamping integer `Retry-After` headers to `[1, 10]` seconds, otherwise `pollIntervalMs`, capped at `maxPollAttempts`).
@@ -14,21 +14,20 @@
  * # Trust Boundaries
  * - Untrusted external inputs (HTTP query parameters, `Authorization` headers, ACME CA directory/order/authorization/problem/PEM responses, and Cloudflare DNS API responses) are validated once at their boundaries using Valibot `object` schemas (allowing extra CA metadata fields) or narrow predicates with zero `any` and zero `as`.
  * - Every order response's `identifiers` set and every fetched authorization's reconstructed effective domain (including already-`"valid"` authorizations) are reconciled against the requested `domains` and re-checked against `ACME_ROOT_DOMAIN` before creating any Cloudflare DNS TXT record.
- * - Operator-configured `Cloudflare.Env` bindings are validated lazily only when `issueAcmeCertificate` or `verifyAcmeBearerAuth` is invoked so unrelated Worker routes remain isolated; all upstream network and body-read rejections are wrapped in sanitized `AcmeUpstreamError` instances so error messages and logs never include secret material.
+ * - Operator-configured `Cloudflare.Env` bindings are consumed lazily only when `issueAcmeCertificate` or `verifyAcmeBearerAuth` is invoked so unrelated Worker routes remain isolated; all upstream network and body-read rejections are wrapped in sanitized `AcmeUpstreamError` instances so error messages and logs never include secret material.
  *
  * # DNS Cleanup Invariants
  * - Every created Cloudflare DNS TXT record ID is appended to `createdRecordIds` immediately upon creation so partial failures still track earlier records.
  * - A `finally` block always attempts to delete every created TXT record via `Promise.allSettled`, logging structured JSON errors via `console.error` (never including API tokens) on deletion failures without throwing or masking the primary result or error.
  *
  * # Error Semantics
- * - Standard `Error`: local configuration or caller contract failures (short `ACME_API_TOKEN`, invalid `ACME_DIRECTORY_URL`, `CLOUDFLARE_ZONE_ID`, `CLOUDFLARE_DNS_API_TOKEN`, or `ACME_ACCOUNT_PRIVATE_KEY`, or empty `domains`).
+ * - Standard `Error`: local key-import failures (invalid `ACME_ACCOUNT_PRIVATE_KEY` PEM/DER).
  * - `AcmeUpstreamError`: upstream ACME CA (`service: "acme"`) or Cloudflare DNS API (`service: "cloudflare_dns"`) network/HTTP/body-read failures, malformed responses, order/identifier/authorization mismatches or failures, pre-finalization `"valid"` / `"processing"` orders, empty `"pending"` orders, or polling timeouts, carrying an HTTP `status` code and never leaking secrets.
  */
 
 import * as valibot from "valibot";
 import { type AcmeCertificateResponse, HttpsUrlSchema } from "../shared/index.ts";
 import {
-  type AcmeAccountKey,
   type AcmeJwsHeaderTarget,
   computeDns01TxtValue,
   generateP384CsrAndPrivateKeyPem,
@@ -38,15 +37,11 @@ import {
 import type { FetchFn } from "./github.ts";
 import { isConstantTimeEqual } from "./session.ts";
 
-export const ACME_ROOT_DOMAIN = "eaimty.com";
-
 const CLOUDFLARE_API_ORIGIN = "https://api.cloudflare.com/client/v4";
-const ACME_USER_AGENT = "eaimty.com";
 const ACME_BAD_NONCE_ERROR_TYPE = "urn:ietf:params:acme:error:badNonce";
 const BEARER_PREFIX = "Bearer ";
 
 const ACME_CHALLENGE_LABEL_PREFIX = "_acme-challenge.";
-const MIN_ACME_API_TOKEN_LENGTH = 32;
 const MAX_DNS_NAME_LENGTH = 253;
 const MAX_ACME_BASE_DOMAIN_LENGTH = MAX_DNS_NAME_LENGTH - ACME_CHALLENGE_LABEL_PREFIX.length;
 const MAX_BAD_NONCE_RETRIES = 2;
@@ -64,7 +59,6 @@ const CERTIFICATE_PEM_END = "-----END CERTIFICATE-----";
 const NON_WHITESPACE_TOKEN_PATTERN = /^\S+$/;
 const ASCII_DOMAIN_CHARACTERS_PATTERN = /^[A-Za-z0-9.*-]+$/;
 const DNS_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
-const CLOUDFLARE_ZONE_ID_PATTERN = /^[a-f0-9]{32}$/i;
 const RETRY_AFTER_INTEGER_PATTERN = /^\d+$/;
 const PEM_BASE64_LINE_PATTERN = /^[A-Za-z0-9+/=]+$/;
 const STANDARD_BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
@@ -179,11 +173,12 @@ export interface AcmeIssueOptions {
   readonly maxPollAttempts: number;
 }
 
-interface ResolvedAcmeConfig {
-  readonly directoryUrl: string;
-  readonly zoneId: string;
-  readonly dnsApiToken: string;
-  readonly accountKey: AcmeAccountKey;
+export interface AcmeEnv {
+  readonly ACME_DIRECTORY_URL: string;
+  readonly ACME_ROOT_DOMAIN: string;
+  readonly ACME_ACCOUNT_PRIVATE_KEY: string;
+  readonly CLOUDFLARE_ZONE_ID: string;
+  readonly CLOUDFLARE_DNS_API_TOKEN: string;
 }
 
 interface SignedAcmeRequestParams {
@@ -212,22 +207,12 @@ function resolveIssueOptions(overrides?: Partial<AcmeIssueOptions>): AcmeIssueOp
   };
 }
 
-function hasWhitespaceOrControlCharacter(value: string): boolean {
-  for (let index = 0; index < value.length; index += 1) {
-    const codeUnit = value.charCodeAt(index);
-    if (codeUnit <= 0x20 || (codeUnit >= 0x7f && codeUnit <= 0x9f)) {
-      return true;
-    }
-  }
-  return /\s/.test(value);
-}
-
-function isAllowedAcmeBaseDomain(baseDomain: string): boolean {
+function isAllowedAcmeBaseDomain(baseDomain: string, rootDomain: string): boolean {
   if (baseDomain.length === 0 || baseDomain.length > MAX_ACME_BASE_DOMAIN_LENGTH) {
     return false;
   }
 
-  if (baseDomain !== ACME_ROOT_DOMAIN && !baseDomain.endsWith(`.${ACME_ROOT_DOMAIN}`)) {
+  if (baseDomain !== rootDomain && !baseDomain.endsWith(`.${rootDomain}`)) {
     return false;
   }
 
@@ -393,6 +378,7 @@ function assertOrderIdentifiersMatch(
 function resolveAuthorizationDomain(
   authorization: AcmeAuthorization,
   requestedDomainSet: ReadonlySet<string>,
+  rootDomain: string,
 ): { readonly effectiveDomain: string; readonly baseDomain: string } {
   const rawIdentifier = authorization.identifier.value.toLowerCase();
   if (!ASCII_DOMAIN_CHARACTERS_PATTERN.test(rawIdentifier)) {
@@ -414,9 +400,9 @@ function resolveAuthorizationDomain(
   const effectiveDomain = authorization.wildcard === true ? `*.${rawIdentifier}` : rawIdentifier;
   const baseDomain = effectiveDomain.startsWith("*.") ? effectiveDomain.slice(2) : effectiveDomain;
 
-  if (!isAllowedAcmeBaseDomain(baseDomain)) {
+  if (!isAllowedAcmeBaseDomain(baseDomain, rootDomain)) {
     throw new AcmeUpstreamError(
-      `ACME authorization identifier "${effectiveDomain}" is outside allowed domain ${ACME_ROOT_DOMAIN}`,
+      `ACME authorization identifier "${effectiveDomain}" is outside allowed domain ${rootDomain}`,
       502,
       "acme",
     );
@@ -503,37 +489,6 @@ function normalizeCertificateChainPem(rawPem: string): string {
   }
 
   return `${trimmed}\n`;
-}
-
-async function resolveAcmeConfig(env: Cloudflare.Env): Promise<ResolvedAcmeConfig> {
-  const directoryUrlResult = valibot.safeParse(HttpsUrlSchema, env.ACME_DIRECTORY_URL);
-  if (!directoryUrlResult.success) {
-    throw new Error("Invalid ACME_DIRECTORY_URL binding: expected a valid https:// URL");
-  }
-
-  if (!CLOUDFLARE_ZONE_ID_PATTERN.test(env.CLOUDFLARE_ZONE_ID)) {
-    throw new Error(
-      "Invalid CLOUDFLARE_ZONE_ID binding: expected a 32-character hexadecimal zone ID",
-    );
-  }
-
-  if (
-    env.CLOUDFLARE_DNS_API_TOKEN.length === 0 ||
-    hasWhitespaceOrControlCharacter(env.CLOUDFLARE_DNS_API_TOKEN)
-  ) {
-    throw new Error(
-      "Invalid CLOUDFLARE_DNS_API_TOKEN binding: must be non-empty and contain no whitespace or control characters",
-    );
-  }
-
-  const accountKey = await importAcmeAccountKey(env.ACME_ACCOUNT_PRIVATE_KEY);
-
-  return {
-    directoryUrl: directoryUrlResult.output,
-    zoneId: env.CLOUDFLARE_ZONE_ID,
-    dnsApiToken: env.CLOUDFLARE_DNS_API_TOKEN,
-    accountKey,
-  };
 }
 
 async function createCloudflareDnsTxtRecord(
@@ -662,10 +617,6 @@ export function verifyAcmeBearerAuth(
   authorizationHeader: string | undefined,
   configuredToken: string,
 ): boolean {
-  if (configuredToken.length < MIN_ACME_API_TOKEN_LENGTH) {
-    throw new Error("ACME_API_TOKEN must be at least 32 characters");
-  }
-
   if (authorizationHeader === undefined || !authorizationHeader.startsWith(BEARER_PREFIX)) {
     return false;
   }
@@ -678,7 +629,7 @@ export function verifyAcmeBearerAuth(
   return isConstantTimeEqual(candidateToken, configuredToken);
 }
 
-export function parseAcmeDomainsQuery(url: URL): AcmeDomainsParseResult {
+export function parseAcmeDomainsQuery(url: URL, rootDomain: string): AcmeDomainsParseResult {
   for (const key of url.searchParams.keys()) {
     if (key !== "domain") {
       return { ok: false, error: "Only the domain query parameter is supported" };
@@ -706,10 +657,10 @@ export function parseAcmeDomainsQuery(url: URL): AcmeDomainsParseResult {
     const isWildcard = normalized.startsWith("*.");
     const baseDomain = isWildcard ? normalized.slice(2) : normalized;
 
-    if (!isAllowedAcmeBaseDomain(baseDomain)) {
+    if (!isAllowedAcmeBaseDomain(baseDomain, rootDomain)) {
       return {
         ok: false,
-        error: `Domain must be ${ACME_ROOT_DOMAIN} or a valid subdomain of ${ACME_ROOT_DOMAIN}`,
+        error: `Domain must be ${rootDomain} or a valid subdomain of ${rootDomain}`,
       };
     }
 
@@ -725,17 +676,13 @@ export function parseAcmeDomainsQuery(url: URL): AcmeDomainsParseResult {
 }
 
 export async function issueAcmeCertificate(
-  env: Cloudflare.Env,
+  env: AcmeEnv,
   domains: readonly string[],
   overrides?: Partial<AcmeIssueOptions>,
 ): Promise<AcmeCertificateResponse> {
-  if (domains.length === 0) {
-    throw new Error("ACME certificate issuance requires at least one domain");
-  }
-
-  const config = await resolveAcmeConfig(env);
+  const accountKey = await importAcmeAccountKey(env.ACME_ACCOUNT_PRIVATE_KEY);
   const options = resolveIssueOptions(overrides);
-  const requestedDomainSet = new Set(domains.map((domain) => domain.toLowerCase()));
+  const requestedDomainSet = new Set(domains);
 
   let currentNonce: string | null = null;
 
@@ -752,11 +699,11 @@ export async function issueAcmeCertificate(
   const fetchDirectory = async (): Promise<AcmeDirectory> => {
     let response: Response;
     try {
-      response = await options.fetchFn(config.directoryUrl, {
+      response = await options.fetchFn(env.ACME_DIRECTORY_URL, {
         method: "GET",
         headers: {
           Accept: "application/json",
-          "User-Agent": ACME_USER_AGENT,
+          "User-Agent": env.ACME_ROOT_DOMAIN,
         },
       });
     } catch {
@@ -800,7 +747,7 @@ export async function issueAcmeCertificate(
       response = await options.fetchFn(directory.newNonce, {
         method: "HEAD",
         headers: {
-          "User-Agent": ACME_USER_AGENT,
+          "User-Agent": env.ACME_ROOT_DOMAIN,
         },
       });
     } catch {
@@ -834,7 +781,7 @@ export async function issueAcmeCertificate(
     for (let attempt = 0; attempt <= MAX_BAD_NONCE_RETRIES; attempt += 1) {
       const nonce = await takeNonce();
       const body = await signAcmeJws({
-        accountKey: config.accountKey,
+        accountKey,
         target: params.target,
         nonce,
         url: params.url,
@@ -845,11 +792,11 @@ export async function issueAcmeCertificate(
         params.acceptHeader === null
           ? {
               "Content-Type": "application/jose+json",
-              "User-Agent": ACME_USER_AGENT,
+              "User-Agent": env.ACME_ROOT_DOMAIN,
             }
           : {
               "Content-Type": "application/jose+json",
-              "User-Agent": ACME_USER_AGENT,
+              "User-Agent": env.ACME_ROOT_DOMAIN,
               Accept: params.acceptHeader,
             };
 
@@ -919,7 +866,7 @@ export async function issueAcmeCertificate(
 
   const accountResponse = await sendSignedAcmeRequest({
     url: directory.newAccount,
-    target: { kind: "jwk", jwk: config.accountKey.publicJwk },
+    target: { kind: "jwk", jwk: accountKey.publicJwk },
     payload: JSON.stringify({ termsOfServiceAgreed: true }),
     expectedStatuses: [200, 201],
     actionLabel: "newAccount",
@@ -1023,6 +970,7 @@ export async function issueAcmeCertificate(
       const { effectiveDomain, baseDomain } = resolveAuthorizationDomain(
         authorization,
         requestedDomainSet,
+        env.ACME_ROOT_DOMAIN,
       );
 
       if (authorization.status === "valid") {
@@ -1056,12 +1004,12 @@ export async function issueAcmeCertificate(
         );
       }
 
-      const txtValue = await computeDns01TxtValue(dnsChallenge.token, config.accountKey.thumbprint);
+      const txtValue = await computeDns01TxtValue(dnsChallenge.token, accountKey.thumbprint);
       const txtRecordKey = `${baseDomain}\0${txtValue}`;
       if (!createdTxtRecordKeys.has(txtRecordKey)) {
         const recordId = await createCloudflareDnsTxtRecord(
-          config.zoneId,
-          config.dnsApiToken,
+          env.CLOUDFLARE_ZONE_ID,
+          env.CLOUDFLARE_DNS_API_TOKEN,
           baseDomain,
           txtValue,
           options.fetchFn,
@@ -1214,7 +1162,12 @@ export async function issueAcmeCertificate(
     if (createdRecordIds.length > 0) {
       const cleanupResults = await Promise.allSettled(
         createdRecordIds.map((recordId) =>
-          deleteCloudflareDnsRecord(config.zoneId, config.dnsApiToken, recordId, options.fetchFn),
+          deleteCloudflareDnsRecord(
+            env.CLOUDFLARE_ZONE_ID,
+            env.CLOUDFLARE_DNS_API_TOKEN,
+            recordId,
+            options.fetchFn,
+          ),
         ),
       );
 

@@ -2,7 +2,7 @@
  * RSS 2.0 XML feed renderer for blog posts.
  *
  * # Contracts
- * - `renderRssFeed(posts)` renders at most `RSS_MAX_ITEMS` (20) posts, assuming
+ * - `renderRssFeed(posts, site)` renders at most `RSS_MAX_ITEMS` (20) posts, assuming
  *   `posts` is already sorted newest-first.
  * - Uses a dedicated lightweight `Marked` instance with GFM enabled and no
  *   syntax highlighting to keep rendering sub-millisecond per post.
@@ -11,7 +11,7 @@
  * - Omits `<lastBuildDate>` if and only if `posts` is empty; otherwise formats
  *   the newest post's `date` as RFC 2822 UTC at `00:00:00 GMT`.
  * - Every emitted URL (`<link>`, `<atom:link>`, `<guid isPermaLink="true">`)
- *   uses canonical `https://eaimty.com` URLs with no trailing slash.
+ *   uses canonical HTTPS URLs built from `site.origin` with no trailing slash.
  *
  * # Escaping Invariants
  * - Illegal XML 1.0 control characters are stripped before escaping.
@@ -21,16 +21,14 @@
  */
 
 import { Marked } from "marked";
-import {
-  canonicalUrl,
-  postPath,
-  RSS_MAX_ITEMS,
-  RSS_PATH,
-  SITE_DESCRIPTION,
-  SITE_ORIGIN,
-  SITE_TITLE,
-} from "../shared/index.ts";
+import { canonicalUrl, postPath, RSS_MAX_ITEMS, RSS_PATH } from "../shared/index.ts";
 import type { StoredPost } from "./github.ts";
+
+export interface RssSiteConfig {
+  readonly origin: string;
+  readonly title: string;
+  readonly description: string;
+}
 
 const rssMarkdown = new Marked({
   gfm: true,
@@ -76,19 +74,15 @@ function escapeXmlAttribute(value: string): string {
 }
 
 function formatRfc2822UtcDate(calendarDate: string): string {
-  const timestamp = Date.parse(`${calendarDate}T00:00:00Z`);
-  if (Number.isNaN(timestamp)) {
-    throw new RangeError(`Invalid calendar date for RSS feed: ${calendarDate}`);
-  }
-  return new Date(timestamp).toUTCString();
+  return new Date(`${calendarDate}T00:00:00Z`).toUTCString();
 }
 
 function renderPostHtml(markdown: string): string {
   return rssMarkdown.parse(markdown, { async: false }).trim();
 }
 
-function renderRssItem(post: StoredPost): string {
-  const itemUrl = canonicalUrl(postPath(post.year, post.slug));
+function renderRssItem(post: StoredPost, siteOrigin: string): string {
+  const itemUrl = canonicalUrl(siteOrigin, postPath(post.year, post.slug));
   const escapedTitle = escapeXmlText(post.title);
   const escapedUrl = escapeXmlText(itemUrl);
   const pubDate = formatRfc2822UtcDate(post.date);
@@ -105,14 +99,17 @@ function renderRssItem(post: StoredPost): string {
   ].join("\n");
 }
 
-export function renderRssFeed(posts: readonly StoredPost[]): string {
+export function renderRssFeed(
+  posts: readonly StoredPost[],
+  site: Pick<RssSiteConfig, "origin" | "title" | "description">,
+): string {
   const feedPosts = posts.slice(0, RSS_MAX_ITEMS);
-  const selfFeedUrl = canonicalUrl(RSS_PATH);
+  const selfFeedUrl = canonicalUrl(site.origin, RSS_PATH);
 
   const channelLines: string[] = [
-    `    <title>${escapeXmlText(SITE_TITLE)}</title>`,
-    `    <link>${escapeXmlText(SITE_ORIGIN)}</link>`,
-    `    <description>${escapeXmlText(SITE_DESCRIPTION)}</description>`,
+    `    <title>${escapeXmlText(site.title)}</title>`,
+    `    <link>${escapeXmlText(site.origin)}</link>`,
+    `    <description>${escapeXmlText(site.description)}</description>`,
     `    <atom:link href="${escapeXmlAttribute(selfFeedUrl)}" rel="self" type="application/rss+xml"/>`,
   ];
 
@@ -124,7 +121,7 @@ export function renderRssFeed(posts: readonly StoredPost[]): string {
   }
 
   for (const post of feedPosts) {
-    channelLines.push(renderRssItem(post));
+    channelLines.push(renderRssItem(post, site.origin));
   }
 
   return [

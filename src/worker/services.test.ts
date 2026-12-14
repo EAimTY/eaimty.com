@@ -14,14 +14,12 @@ import {
   IssueProtocolError,
   type LegacyComment,
   RSS_MAX_ITEMS,
-  SITE_DESCRIPTION,
-  SITE_ORIGIN,
-  SITE_TITLE,
   serializePageIssueBody,
   serializePostIssueBody,
 } from "../shared/index.ts";
 import {
   CACHED_AT_HEADER,
+  commentsCacheKey,
   type EdgeCacheStorage,
   invalidateCacheKey,
   pagesCacheKey,
@@ -52,6 +50,7 @@ import {
   buildPostMeta,
   buildYearMeta,
   extractMarkdownDescription,
+  type HtmlSiteConfig,
   renderHtmlShell,
 } from "./html.ts";
 import { renderRssFeed } from "./rss.ts";
@@ -110,16 +109,28 @@ function jsonResponse(payload: unknown, status: number = 200): Response {
   });
 }
 
+const TEST_SITE_DOMAIN = "blog.example.com";
+
+const TEST_SITE: HtmlSiteConfig = {
+  origin: `https://${TEST_SITE_DOMAIN}`,
+  title: "Example's Blog",
+  description: "Example blog description",
+  lang: "zh-CN",
+};
+
+const TEST_REPO = "example/blog";
+
 const TEST_GITHUB_ENV: GitHubServerEnv = {
-  GITHUB_REPO: "EAimTY/eaimty.com",
+  GITHUB_REPO: TEST_REPO,
   GITHUB_TOKEN: "ghp_testToken",
+  SITE_DOMAIN: TEST_SITE_DOMAIN,
 };
 
 describe("edge cache helpers (cache.ts)", () => {
   it("serves fresh hits directly from cache without calling fetcher", async () => {
     const cache = createMemoryCache();
     const inFlight = new Map<string, Promise<unknown>>();
-    const key = postsCacheKey("EAimTY/eaimty.com");
+    const key = postsCacheKey(TEST_REPO);
     let nowMs = 1_000_000;
     let fetchCount = 0;
 
@@ -163,7 +174,7 @@ describe("edge cache helpers (cache.ts)", () => {
   it("clamps minor multi-POP negative clock skew (cachedAtMs > nowMs) to age 0 and serves a fresh hit without evicting", async () => {
     const cache = createMemoryCache();
     const inFlight = new Map<string, Promise<unknown>>();
-    const key = postsCacheKey("EAimTY/eaimty.com");
+    const key = postsCacheKey(TEST_REPO);
     const writeTimeMs = 1_500_000;
     let fetchCount = 0;
 
@@ -210,7 +221,7 @@ describe("edge cache helpers (cache.ts)", () => {
   it("serves stale hits immediately and schedules one deduplicated waitUntil refresh that updates cache", async () => {
     const cache = createMemoryCache();
     const inFlight = new Map<string, Promise<unknown>>();
-    const key = pagesCacheKey("EAimTY/eaimty.com");
+    const key = pagesCacheKey(TEST_REPO);
     let nowMs = 2_000_000;
 
     // Seed cache at t = 2_000_000
@@ -284,7 +295,14 @@ describe("edge cache helpers (cache.ts)", () => {
   it("coalesces concurrent cold misses into a single upstream fetcher call", async () => {
     const cache = createMemoryCache();
     const inFlight = new Map<string, Promise<unknown>>();
-    const key = rssCacheKey("EAimTY/eaimty.com");
+    const key = rssCacheKey(TEST_REPO, TEST_SITE);
+    expect(key).not.toBe(
+      rssCacheKey(TEST_REPO, { ...TEST_SITE, origin: "https://other.example.com" }),
+    );
+    expect(key).not.toBe(rssCacheKey(TEST_REPO, { ...TEST_SITE, title: "Other Title" }));
+    expect(key).not.toBe(
+      rssCacheKey(TEST_REPO, { ...TEST_SITE, description: "Other Description" }),
+    );
     const deferred = createDeferred<string>();
     let fetchCount = 0;
 
@@ -319,7 +337,7 @@ describe("edge cache helpers (cache.ts)", () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
     const cache = createMemoryCache();
     const inFlight = new Map<string, Promise<unknown>>();
-    const key = postsCacheKey("EAimTY/eaimty.com");
+    const key = postsCacheKey(TEST_REPO);
     let nowMs = 10_000_000;
 
     // Seed entry at t = 10_000_000
@@ -379,7 +397,8 @@ describe("edge cache helpers (cache.ts)", () => {
   it("removes cached entries via invalidateCacheKey so the next TTL read fetches fresh data", async () => {
     const cache = createMemoryCache();
     const inFlight = new Map<string, Promise<unknown>>();
-    const key = "https://cache.eaimty.internal/v1/repos/EAimTY%2Feaimty.com/issues/1/comments";
+    const key = commentsCacheKey(TEST_REPO, 1);
+    expect(key).toBe("https://cache.blog.internal/v1/repos/example%2Fblog/issues/1/comments");
     let version = 0;
 
     const read = () =>
@@ -406,7 +425,7 @@ describe("edge cache helpers (cache.ts)", () => {
   it("refreshJsonWithSwr bypasses stale entries, writes fresh timestamps, and coalesces with in-flight SWR refreshes", async () => {
     const cache = createMemoryCache();
     const inFlight = new Map<string, Promise<unknown>>();
-    const key = postsCacheKey("EAimTY/eaimty.com");
+    const key = postsCacheKey(TEST_REPO);
     let nowMs = 30_000_000;
 
     await readOrFetchJsonWithSwr<string[]>({
@@ -947,19 +966,19 @@ describe("RSS 2.0 renderer (rss.ts)", () => {
       }),
     );
 
-    const xml = renderRssFeed(posts);
+    const xml = renderRssFeed(posts, TEST_SITE);
     const itemMatches = xml.match(/<item>/g) ?? [];
     expect(itemMatches.length).toBe(RSS_MAX_ITEMS);
-    expect(xml).toContain(`<link>${SITE_ORIGIN}</link>`);
+    expect(xml).toContain(`<link>${TEST_SITE.origin}</link>`);
     expect(xml).toContain(
-      `<atom:link href="${SITE_ORIGIN}/rss.xml" rel="self" type="application/rss+xml"/>`,
+      `<atom:link href="${TEST_SITE.origin}/rss.xml" rel="self" type="application/rss+xml"/>`,
     );
     expect(xml).toContain("<lastBuildDate>Sun, 01 Jun 2025 00:00:00 GMT</lastBuildDate>");
-    expect(xml).toContain(`<link>${SITE_ORIGIN}/2025/post-0</link>`);
-    expect(xml).toContain(`<guid isPermaLink="true">${SITE_ORIGIN}/2025/post-0</guid>`);
+    expect(xml).toContain(`<link>${TEST_SITE.origin}/2025/post-0</link>`);
+    expect(xml).toContain(`<guid isPermaLink="true">${TEST_SITE.origin}/2025/post-0</guid>`);
     expect(xml).toContain("<pubDate>Sun, 01 Jun 2025 00:00:00 GMT</pubDate>");
     expect(xml).not.toContain("/2025/post-20");
-    expect(xml).not.toContain(`${SITE_ORIGIN}/</link>`);
+    expect(xml).not.toContain(`${TEST_SITE.origin}/</link>`);
   });
 
   it("escapes XML special characters and strips illegal XML 1.0 control characters", () => {
@@ -968,7 +987,7 @@ describe("RSS 2.0 renderer (rss.ts)", () => {
       body: "Hello & **world** <tag>\u0000\tkept-tab\nkept-newline",
     });
 
-    const xml = renderRssFeed([post]);
+    const xml = renderRssFeed([post], TEST_SITE);
     expect(xml).toContain("<title>A &amp; B &lt;script&gt;Title</title>");
     // Markdown renders `&` to HTML `&amp;`, which XML escaping then encodes as `&amp;amp;`.
     expect(xml).toContain("&lt;p&gt;Hello &amp;amp; &lt;strong&gt;world&lt;/strong&gt;");
@@ -990,8 +1009,9 @@ describe("RSS 2.0 renderer (rss.ts)", () => {
   });
 
   it("omits <lastBuildDate> when posts list is empty", () => {
-    const xml = renderRssFeed([]);
-    expect(xml).toContain(`<title>${SITE_TITLE}</title>`);
+    const xml = renderRssFeed([], TEST_SITE);
+    expect(xml).toContain(`<title>${TEST_SITE.title}</title>`);
+    expect(xml).toContain(`<description>${TEST_SITE.description}</description>`);
     expect(xml).not.toContain("<lastBuildDate>");
     expect(xml).not.toContain("<item>");
   });
@@ -1010,7 +1030,7 @@ describe("HTML metadata extraction and builders (html.ts)", () => {
       "> Quoted **bold** and *italic* with `inlineCode` and [a link](https://example.com) plus <span>HTML</span>.",
     ].join("\n");
 
-    const extracted = extractMarkdownDescription(markdown);
+    const extracted = extractMarkdownDescription(markdown, TEST_SITE.description);
     expect(extracted).toBe(
       "Heading Title Quoted bold and italic with inlineCode and a link plus HTML .",
     );
@@ -1020,14 +1040,14 @@ describe("HTML metadata extraction and builders (html.ts)", () => {
 
     // Word-boundary truncation
     const longText = "Alpha beta gamma delta epsilon zeta eta theta iota kappa";
-    const truncated = extractMarkdownDescription(longText, 25);
+    const truncated = extractMarkdownDescription(longText, TEST_SITE.description, 25);
     expect(truncated.length).toBeLessThanOrEqual(25);
     expect(truncated.endsWith("…")).toBe(true);
     expect(truncated).toBe("Alpha beta gamma delta…");
 
     // Surrogate-pair safety (🚀 is two UTF-16 code units: 0xD83D 0xDE80)
     const withEmoji = "abc🚀def";
-    const emojiTruncated = extractMarkdownDescription(withEmoji, 5);
+    const emojiTruncated = extractMarkdownDescription(withEmoji, TEST_SITE.description, 5);
     expect(emojiTruncated).toBe("abc…");
     // Ensure no unpaired high surrogate at the end before ellipsis
     for (let index = 0; index < emojiTruncated.length; index += 1) {
@@ -1035,68 +1055,77 @@ describe("HTML metadata extraction and builders (html.ts)", () => {
       expect(code >= 0xd800 && code <= 0xdbff).toBe(false);
     }
 
-    // Fallback to SITE_DESCRIPTION when nothing visible remains
+    // Fallback to configured site description when nothing visible remains
     expect(
-      extractMarkdownDescription("<!--more-->\n```\ncode only\n```\n![img](https://a.test/x.png)"),
-    ).toBe(SITE_DESCRIPTION);
+      extractMarkdownDescription(
+        "<!--more-->\n```\ncode only\n```\n![img](https://a.test/x.png)",
+        TEST_SITE.description,
+      ),
+    ).toBe(TEST_SITE.description);
   });
 
   it("builds exact document metadata for home, year, post, page, and 404 routes", () => {
-    expect(buildHomeMeta()).toEqual({
-      title: SITE_TITLE,
-      description: SITE_DESCRIPTION,
-      canonicalUrl: SITE_ORIGIN,
+    expect(buildHomeMeta(TEST_SITE)).toEqual({
+      title: TEST_SITE.title,
+      description: TEST_SITE.description,
+      canonicalUrl: TEST_SITE.origin,
       ogType: "website",
       status: 200,
     });
 
-    expect(buildYearMeta("2025")).toEqual({
-      title: `Posts in 2025 - ${SITE_TITLE}`,
-      description: `Posts published in 2025 on ${SITE_TITLE}`,
-      canonicalUrl: `${SITE_ORIGIN}/2025`,
+    expect(buildYearMeta("2025", TEST_SITE)).toEqual({
+      title: `Posts in 2025 - ${TEST_SITE.title}`,
+      description: `Posts published in 2025 on ${TEST_SITE.title}`,
+      canonicalUrl: `${TEST_SITE.origin}/2025`,
       ogType: "website",
       status: 200,
     });
 
     expect(
-      buildPostMeta({
-        title: "Hello Worker",
-        year: "2025",
-        slug: "hello-worker",
-        body: "Intro paragraph with **formatting**.",
-      }),
+      buildPostMeta(
+        {
+          title: "Hello Worker",
+          year: "2025",
+          slug: "hello-worker",
+          body: "Intro paragraph with **formatting**.",
+        },
+        TEST_SITE,
+      ),
     ).toEqual({
-      title: `Hello Worker - ${SITE_TITLE}`,
+      title: `Hello Worker - ${TEST_SITE.title}`,
       description: "Intro paragraph with formatting.",
-      canonicalUrl: `${SITE_ORIGIN}/2025/hello-worker`,
+      canonicalUrl: `${TEST_SITE.origin}/2025/hello-worker`,
       ogType: "article",
       status: 200,
     });
 
     expect(
-      buildPageMeta({
-        title: "About",
-        slug: "about",
-        body: "Standalone *about* page.",
-      }),
+      buildPageMeta(
+        {
+          title: "About",
+          slug: "about",
+          body: "Standalone *about* page.",
+        },
+        TEST_SITE,
+      ),
     ).toEqual({
-      title: `About - ${SITE_TITLE}`,
+      title: `About - ${TEST_SITE.title}`,
       description: "Standalone about page.",
-      canonicalUrl: `${SITE_ORIGIN}/about`,
+      canonicalUrl: `${TEST_SITE.origin}/about`,
       ogType: "website",
       status: 200,
     });
 
-    expect(buildNotFoundMeta()).toEqual({
-      title: `Not Found - ${SITE_TITLE}`,
-      description: SITE_DESCRIPTION,
+    expect(buildNotFoundMeta(TEST_SITE)).toEqual({
+      title: `Not Found - ${TEST_SITE.title}`,
+      description: TEST_SITE.description,
       canonicalUrl: null,
       ogType: "website",
       status: 404,
     });
   });
 
-  it("renderHtmlShell escapes untrusted metadata via HTMLRewriter and fails fast when /index.html asset is not 200", async () => {
+  it("renderHtmlShell rewrites html lang, injects RSS link and og:site_name, escapes untrusted metadata, and fails fast when /index.html asset is not 200", async () => {
     const brokenAssets: Fetcher = {
       async fetch(): Promise<Response> {
         return new Response("Missing", { status: 404 });
@@ -1106,14 +1135,14 @@ describe("HTML metadata extraction and builders (html.ts)", () => {
       },
     };
 
-    await expect(renderHtmlShell(brokenAssets, buildHomeMeta())).rejects.toThrow(
-      "Failed to fetch HTML shell asset /index.html (HTTP 404)",
-    );
+    await expect(
+      renderHtmlShell(brokenAssets, TEST_SITE, buildHomeMeta(TEST_SITE)),
+    ).rejects.toThrow("Failed to fetch HTML shell asset /index.html (HTTP 404)");
 
     const htmlAssets: Fetcher = {
       async fetch(): Promise<Response> {
         return new Response(
-          '<!doctype html><html><head><meta name="description" content="old" /><title>old</title></head><body></body></html>',
+          '<!doctype html><html><head><meta name="description" content="" /><title></title></head><body></body></html>',
           { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } },
         );
       },
@@ -1123,23 +1152,31 @@ describe("HTML metadata extraction and builders (html.ts)", () => {
     };
 
     const beforeTransformCount = htmlRewriterHandle?.getTransformCount() ?? 0;
-    const meta = buildPostMeta({
-      title: 'A & B <script>"xss"</script>',
-      year: "2025",
-      slug: "xss-test",
-      body: 'Body with "quotes" & <tags> and $& replacement chars',
-    });
-    const response = await renderHtmlShell(htmlAssets, meta);
+    const meta = buildPostMeta(
+      {
+        title: 'A & B <script>"xss"</script>',
+        year: "2025",
+        slug: "xss-test",
+        body: 'Body with "quotes" & <tags> and $& replacement chars',
+      },
+      TEST_SITE,
+    );
+    const response = await renderHtmlShell(htmlAssets, TEST_SITE, meta);
     expect(response.status).toBe(200);
     const html = await response.text();
     if (htmlRewriterHandle?.isInstalled) {
       expect(htmlRewriterHandle.getTransformCount()).toBeGreaterThan(beforeTransformCount);
     }
+    expect(html).toContain(`<html lang="${TEST_SITE.lang}">`);
     expect(html).toContain(
-      `<title>A &amp; B &lt;script&gt;"xss"&lt;/script&gt; - ${SITE_TITLE}</title>`,
+      '<link rel="alternate" type="application/rss+xml" title="Example&#39;s Blog" href="/rss.xml" />',
+    );
+    expect(html).toContain('<meta property="og:site_name" content="Example&#39;s Blog" />');
+    expect(html).toContain(
+      `<title>A &amp; B &lt;script&gt;"xss"&lt;/script&gt; - ${TEST_SITE.title}</title>`,
     );
     expect(html).toContain(
-      '<meta property="og:title" content="A &amp; B &lt;script&gt;&quot;xss&quot;&lt;/script&gt; - EAimTY&#39;s Blog" />',
+      '<meta property="og:title" content="A &amp; B &lt;script&gt;&quot;xss&quot;&lt;/script&gt; - Example&#39;s Blog" />',
     );
     expect(html).toContain(
       '<meta name="description" content="Body with &quot;quotes&quot; &amp; and $&amp; replacement chars" />',

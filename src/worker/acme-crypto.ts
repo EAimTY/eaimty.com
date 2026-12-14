@@ -4,16 +4,14 @@
  * # Cryptographic & Wire Format Invariants
  * - Only ECDSA on NIST P-384 (`namedCurve: "P-384"`) with SHA-384 (`alg: "ES384"`, signature algorithm OID `1.2.840.10045.4.3.3`) is supported.
  * - Base64url helpers (`encodeBase64Url`, `encodeUtf8Base64Url`) emit unpadded RFC 4648 §5 strings using chunked byte-to-binary conversion safe for arbitrarily large `Uint8Array` buffers.
- * - `importAcmeAccountKey` strictly accepts a single PKCS#8 PEM block (`-----BEGIN PRIVATE KEY-----` ... `-----END PRIVATE KEY-----`), rejecting SEC1 `BEGIN EC PRIVATE KEY`, multiple blocks, leading/trailing non-whitespace text, blank body lines, or non-canonical standard base64, validates that the imported key is ECDSA P-384 with 48-byte (64-character base64url) `x` and `y` coordinates, and returns a non-extractable signing `CryptoKey`.
+ * - `importAcmeAccountKey` decodes a PKCS#8 PEM block (`-----BEGIN PRIVATE KEY-----` ... `-----END PRIVATE KEY-----`), imports it as a non-extractable ECDSA P-384 signing `CryptoKey`, exports the public JWK coordinates, and computes the RFC 7638 SHA-256 thumbprint without leaking raw key material in error messages.
  * - RFC 7638 JWK thumbprints digest the canonical whitespace-free JSON `{"crv":"P-384","kty":"EC","x":"...","y":"..."}` with SHA-256 and encode the 32-byte digest as unpadded base64url.
- * - `signAcmeJws` emits RFC 8555 §6.2-6.3 Flattened JWS JSON (`{ protected, payload, signature }`): `payload: null` encodes POST-as-GET (`payload: ""`), non-null `payload` is UTF-8 base64url-encoded, and the raw 96-byte IEEE P1363 `(r || s)` signature from `crypto.subtle.sign` is length-verified before base64url encoding.
+ * - `signAcmeJws` emits RFC 8555 §6.2-6.3 Flattened JWS JSON (`{ protected, payload, signature }`): `payload: null` encodes POST-as-GET (`payload: ""`) and non-null `payload` is UTF-8 base64url-encoded.
  * - `computeDns01TxtValue` derives the RFC 8555 §8.4 DNS-01 TXT record value as `base64url(SHA-256("${token}.${jwkThumbprint}"))`.
  * - `generateP384CsrAndPrivateKeyPem` builds an RFC 2986 PKCS#10 DER `CertificationRequest` with `version = 0`, empty `subject` (`SEQUENCE {}`), raw Web Crypto SPKI DER `subjectPKInfo`, a single `[0] IMPLICIT` (`0xA0`) `extensionRequest` attribute (OID `1.2.840.113549.1.9.14`) containing one `subjectAltName` extension (OID `2.5.29.17`) of `[2] IMPLICIT IA5String` (`0x82`) `dNSName` entries in caller order, `signatureAlgorithm` `SEQUENCE { OID 1.2.840.10045.4.3.3 }` with parameters omitted per RFC 5758 §3.2, and a `BIT STRING` (`0x00` unused bits) wrapping canonical DER `SEQUENCE { INTEGER r, INTEGER s }`. Single-element `SET` and `[0] IMPLICIT SET OF Attribute` structures trivially satisfy DER element-sorting rules. The generated private key is formatted as standard 64-column PKCS#8 PEM.
  *
  * # Trust Boundary
- * - `importAcmeAccountKey` treats `pkcs8Pem` as untrusted external secret material: it validates PEM framing, canonical base64, Web Crypto P-384 PKCS#8 import, and exported public JWK coordinates once, throwing fixed `Error` messages that never include raw PEM, DER, or JWK material.
- * - `generateP384CsrAndPrivateKeyPem` validates that `domains` is non-empty and that every domain contains only printable ASCII (`0x21`-`0x7e`) valid for ASN.1 `IA5String`.
- * - Internal signing and challenge helpers (`signAcmeJws`, `computeDns01TxtValue`) trust first-party types (`AcmeAccountKey`, `EcP384PublicJwk`, `AcmeJwsSignParams`) without redundant schema re-validation.
+ * - Every function in this module is internal to the Worker: `domains` has already been validated once at the HTTP boundary (`parseAcmeDomainsQuery`), `pkcs8Pem` comes from operator-configured `Cloudflare.Env`, and Web Crypto outputs (`importKey`, `exportKey`, `sign`, `generateKey`) are trusted without redundant re-validation.
  */
 
 const PKCS8_PEM_HEADER = "-----BEGIN PRIVATE KEY-----";
@@ -22,12 +20,6 @@ const PEM_LINE_WIDTH = 64;
 const BASE64_CHUNK_SIZE = 0x8000;
 
 const ECDSA_P384_COORDINATE_BYTE_LENGTH = 48;
-const ECDSA_P384_COORDINATE_BASE64URL_LENGTH = 64;
-const ECDSA_P384_RAW_SIGNATURE_BYTE_LENGTH = ECDSA_P384_COORDINATE_BYTE_LENGTH * 2;
-
-const BASE64_LINE_PATTERN = /^[A-Za-z0-9+/=]+$/;
-const STANDARD_BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
-const BASE64URL_PATTERN = /^[A-Za-z0-9_-]+$/;
 
 const DER_TAG_INTEGER = 0x02;
 const DER_TAG_BIT_STRING = 0x03;
@@ -99,53 +91,28 @@ function encodeBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-function decodeStandardBase64(encoded: string): Uint8Array {
-  if (encoded.length === 0 || encoded.length % 4 !== 0 || !STANDARD_BASE64_PATTERN.test(encoded)) {
-    throw new Error("Invalid base64 encoding in PKCS#8 PEM block");
+function decodePkcs8Pem(pkcs8Pem: string): Uint8Array {
+  const lines = pkcs8Pem.trim().split(/\r?\n/);
+  if (
+    lines.length < 3 ||
+    lines[0] !== PKCS8_PEM_HEADER ||
+    lines[lines.length - 1] !== PKCS8_PEM_FOOTER
+  ) {
+    throw new Error("ACME account key must be a PKCS#8 PEM block (BEGIN PRIVATE KEY)");
   }
 
   let binary: string;
   try {
-    binary = atob(encoded);
+    binary = atob(lines.slice(1, -1).join(""));
   } catch {
-    throw new Error("Invalid base64 encoding in PKCS#8 PEM block");
+    throw new Error("Failed to decode ACME account key PEM");
   }
 
   const bytes = new Uint8Array(binary.length);
   for (let index = 0; index < binary.length; index += 1) {
     bytes[index] = binary.charCodeAt(index);
   }
-
-  if (encodeBase64(bytes) !== encoded) {
-    throw new Error("Non-canonical base64 encoding in PKCS#8 PEM block");
-  }
-
   return bytes;
-}
-
-function decodePkcs8Pem(pkcs8Pem: string): Uint8Array {
-  const trimmed = pkcs8Pem.trim();
-  if (trimmed.length === 0) {
-    throw new Error("ACME account key PEM must not be empty");
-  }
-
-  const lines = trimmed.split(/\r?\n/);
-  if (
-    lines.length < 3 ||
-    lines[0] !== PKCS8_PEM_HEADER ||
-    lines[lines.length - 1] !== PKCS8_PEM_FOOTER
-  ) {
-    throw new Error("ACME account key must be a single PKCS#8 PEM block (BEGIN PRIVATE KEY)");
-  }
-
-  const bodyLines = lines.slice(1, -1);
-  for (const line of bodyLines) {
-    if (line.length === 0 || !BASE64_LINE_PATTERN.test(line)) {
-      throw new Error("Invalid base64 body in PKCS#8 PEM block");
-    }
-  }
-
-  return decodeStandardBase64(bodyLines.join(""));
 }
 
 function formatPkcs8Pem(pkcs8Der: Uint8Array): string {
@@ -155,14 +122,6 @@ function formatPkcs8Pem(pkcs8Der: Uint8Array): string {
     lines.push(base64.slice(offset, offset + PEM_LINE_WIDTH));
   }
   return `${PKCS8_PEM_HEADER}\n${lines.join("\n")}\n${PKCS8_PEM_FOOTER}\n`;
-}
-
-function isValidP384Coordinate(value: string | undefined): value is string {
-  return (
-    typeof value === "string" &&
-    value.length === ECDSA_P384_COORDINATE_BASE64URL_LENGTH &&
-    BASE64URL_PATTERN.test(value)
-  );
 }
 
 function concatBytes(parts: readonly Uint8Array[]): Uint8Array {
@@ -181,10 +140,6 @@ function concatBytes(parts: readonly Uint8Array[]): Uint8Array {
 }
 
 function encodeDerLength(length: number): Uint8Array {
-  if (!Number.isSafeInteger(length) || length < 0) {
-    throw new Error("DER length must be a non-negative safe integer");
-  }
-
   if (length < 0x80) {
     return new Uint8Array([length]);
   }
@@ -217,22 +172,13 @@ function encodeDerSet(elements: readonly Uint8Array[]): Uint8Array {
 }
 
 function encodeDerPositiveInteger(unsignedBytes: Uint8Array): Uint8Array {
-  if (unsignedBytes.length === 0) {
-    throw new Error("DER positive integer input must not be empty");
-  }
-
   let startIndex = 0;
   while (startIndex < unsignedBytes.length - 1 && unsignedBytes[startIndex] === 0x00) {
     startIndex += 1;
   }
 
   const trimmed = unsignedBytes.subarray(startIndex);
-  const firstByte = trimmed[0];
-  if (firstByte === undefined) {
-    throw new Error("DER positive integer input must not be empty");
-  }
-
-  if ((firstByte & 0x80) !== 0) {
+  if (((trimmed[0] ?? 0) & 0x80) !== 0) {
     const padded = new Uint8Array(trimmed.length + 1);
     padded[0] = 0x00;
     padded.set(trimmed, 1);
@@ -250,27 +196,10 @@ function encodeDerBitString(content: Uint8Array): Uint8Array {
 }
 
 function encodeDnsName(domain: string): Uint8Array {
-  if (domain.length === 0) {
-    throw new Error("CSR domain name must not be empty");
-  }
-
-  const asciiBytes = new Uint8Array(domain.length);
-  for (let index = 0; index < domain.length; index += 1) {
-    const codeUnit = domain.charCodeAt(index);
-    if (codeUnit < 0x21 || codeUnit > 0x7e) {
-      throw new Error("CSR domain name must contain only printable ASCII characters");
-    }
-    asciiBytes[index] = codeUnit;
-  }
-
-  return encodeDerTlv(DER_TAG_CONTEXT_IMPLICIT_DNS_NAME, asciiBytes);
+  return encodeDerTlv(DER_TAG_CONTEXT_IMPLICIT_DNS_NAME, textEncoder.encode(domain));
 }
 
 function convertP384P1363SignatureToDer(rawSignature: Uint8Array): Uint8Array {
-  if (rawSignature.length !== ECDSA_P384_RAW_SIGNATURE_BYTE_LENGTH) {
-    throw new Error("ECDSA P-384 signature must be exactly 96 bytes");
-  }
-
   const rBytes = rawSignature.subarray(0, ECDSA_P384_COORDINATE_BYTE_LENGTH);
   const sBytes = rawSignature.subarray(ECDSA_P384_COORDINATE_BYTE_LENGTH);
   return encodeDerSequence([encodeDerPositiveInteger(rBytes), encodeDerPositiveInteger(sBytes)]);
@@ -301,17 +230,12 @@ export async function importAcmeAccountKey(pkcs8Pem: string): Promise<AcmeAccoun
   }
 
   const exportedJwk = await crypto.subtle.exportKey("jwk", extractablePrivateKey);
-  if (exportedJwk instanceof ArrayBuffer) {
-    throw new Error("Unexpected binary export when reading ACME account public JWK");
-  }
-
   if (
-    exportedJwk.kty !== "EC" ||
-    exportedJwk.crv !== "P-384" ||
-    !isValidP384Coordinate(exportedJwk.x) ||
-    !isValidP384Coordinate(exportedJwk.y)
+    exportedJwk instanceof ArrayBuffer ||
+    exportedJwk.x === undefined ||
+    exportedJwk.y === undefined
   ) {
-    throw new Error("ACME account key must be a valid ECDSA P-384 key");
+    throw new Error("Unexpected JWK export when reading ACME account public key");
   }
 
   const privateKey = await crypto.subtle.importKey(
@@ -375,9 +299,6 @@ export async function signAcmeJws(params: AcmeJwsSignParams): Promise<string> {
     signingInput,
   );
   const signatureBytes = new Uint8Array(signatureBuffer);
-  if (signatureBytes.length !== ECDSA_P384_RAW_SIGNATURE_BYTE_LENGTH) {
-    throw new Error("ECDSA P-384 signature must be exactly 96 bytes");
-  }
 
   return JSON.stringify({
     protected: protectedEncoded,
@@ -395,10 +316,6 @@ export async function computeDns01TxtValue(token: string, jwkThumbprint: string)
 export async function generateP384CsrAndPrivateKeyPem(
   domains: readonly string[],
 ): Promise<GeneratedCsrBundle> {
-  if (domains.length === 0) {
-    throw new Error("CSR generation requires at least one domain name");
-  }
-
   const encodedDnsNames = domains.map(encodeDnsName);
 
   const generated = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-384" }, true, [

@@ -2,15 +2,15 @@
  * Unit and in-process protocol tests for the ACME v2 (RFC 8555) DNS-01 certificate issuance service (`src/worker/acme.ts`).
  *
  * # Coverage
- * - `verifyAcmeBearerAuth`: lazy fail-fast enforcement for `< 32`-char `ACME_API_TOKEN`, exact `"Bearer "` scheme validation, whitespace rejection, wrong-token rejection, and constant-time matching.
+ * - `verifyAcmeBearerAuth`: exact `"Bearer "` scheme validation, whitespace rejection, wrong-token rejection, and constant-time matching.
  * - `parseAcmeDomainsQuery`: apex, subdomain, multi-level subdomain, wildcard, case normalization, multi-domain ordering, 20-domain (unbounded) support, and rejection of unknown query params, missing/empty values, comma lists, duplicates, suffix spoofing, invalid wildcards, underscores, invalid dots/hyphens/spaces, non-ASCII lookalikes, 64-char labels, and >237-char base domains (ensuring `_acme-challenge.<baseDomain>` stays <= 253 chars).
- * - `issueAcmeCertificate`: full in-process RFC 8555 + Cloudflare DNS API state machine with real Web Crypto ECDSA P-384 JWS signature verification (`crypto.subtle.verify`), real DER CSR SAN and signature verification, RFC 8555 §7.1.4 wildcard authorizations (`wildcard: true` without `*.` in `identifier.value`), apex+wildcard dual TXT creation & cleanup, deduplication of authorization URLs / identical `(baseDomain, txtValue)` DNS writes / challenge trigger URLs, `badNonce` retry and retry-limit failure, already-`valid` authorization + `ready` order fast path, `Retry-After` clamping & polling timeout, order `identifiers` reconciliation, pre-finalize `"valid"` / `"processing"` and empty-`pending` rejection, unrequested in-zone and out-of-scope authorization rejection (including already-`valid` authorizations), strict PEM chain validation, sanitized network/body-read `AcmeUpstreamError` wrapping without secret leakage, order `"invalid"` cleanup, partial Cloudflare DNS create failure cleanup, `finally` DNS delete failure structured logging without secret leakage, and lazy `Cloudflare.Env` binding validation.
+ * - `issueAcmeCertificate`: full in-process RFC 8555 + Cloudflare DNS API state machine with real Web Crypto ECDSA P-384 JWS signature verification (`crypto.subtle.verify`), real DER CSR SAN and signature verification, RFC 8555 §7.1.4 wildcard authorizations (`wildcard: true` without `*.` in `identifier.value`), apex+wildcard dual TXT creation & cleanup, deduplication of authorization URLs / identical `(baseDomain, txtValue)` DNS writes / challenge trigger URLs, `badNonce` retry and retry-limit failure, already-`valid` authorization + `ready` order fast path, `Retry-After` clamping & polling timeout, order `identifiers` reconciliation, pre-finalize `"valid"` / `"processing"` and empty-`pending` rejection, unrequested in-zone and out-of-scope authorization rejection (including already-`valid` authorizations), strict PEM chain validation, sanitized network/body-read `AcmeUpstreamError` wrapping without secret leakage, order `"invalid"` cleanup, partial Cloudflare DNS create failure cleanup, `finally` DNS delete failure structured logging without secret leakage, and lazy `ACME_ACCOUNT_PRIVATE_KEY` import failure without network calls or secret leakage.
  */
 
 import * as valibot from "valibot";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  ACME_ROOT_DOMAIN,
+  type AcmeEnv,
   AcmeUpstreamError,
   issueAcmeCertificate,
   parseAcmeDomainsQuery,
@@ -18,6 +18,8 @@ import {
 } from "./acme.ts";
 import { computeDns01TxtValue, encodeBase64Url, importAcmeAccountKey } from "./acme-crypto.ts";
 import type { FetchFn } from "./github.ts";
+
+const TEST_ACME_ROOT_DOMAIN = "example.org";
 
 const TEST_ACME_API_TOKEN = "acme-bearer-secret-token-0123456789abcdef";
 const TEST_CLOUDFLARE_ZONE_ID = "0123456789abcdef0123456789abcdef";
@@ -378,39 +380,10 @@ interface MockAcmeAndDnsState {
   certificateAcceptHeader: string | null;
 }
 
-function createStubAssetsFetcher(): Fetcher {
+function createTestEnv(accountPrivateKeyPem: string, overrides: Partial<AcmeEnv> = {}): AcmeEnv {
   return {
-    async fetch(): Promise<Response> {
-      return new Response("Not found", { status: 404 });
-    },
-    connect(): never {
-      throw new Error("connect not implemented in test ASSETS stub");
-    },
-  };
-}
-
-// `bindings.text(...)` narrows `ACME_DIRECTORY_URL` to its default literal in generated Worker types,
-// while Cloudflare Dashboard text bindings can still be overridden to arbitrary strings at runtime.
-function withRuntimeDirectoryUrl(env: Cloudflare.Env, directoryUrl: string): Cloudflare.Env {
-  return {
-    ...env,
-    ACME_DIRECTORY_URL: directoryUrl as Cloudflare.Env["ACME_DIRECTORY_URL"],
-  };
-}
-
-function createTestEnv(
-  accountPrivateKeyPem: string,
-  overrides: Partial<Cloudflare.Env> = {},
-): Cloudflare.Env {
-  return {
-    ASSETS: createStubAssetsFetcher(),
-    GITHUB_REPO: "EAimTY/eaimty.com",
-    GITHUB_TOKEN: "ghp_test_token_unused",
-    GITHUB_APP_CLIENT_ID: "Iv1.testClientId",
-    GITHUB_APP_CLIENT_SECRET: "test-client-secret",
-    SESSION_SECRET: "test-session-secret-0123456789abcdef",
     ACME_DIRECTORY_URL: TEST_ACME_DIRECTORY_URL,
-    ACME_API_TOKEN: TEST_ACME_API_TOKEN,
+    ACME_ROOT_DOMAIN: TEST_ACME_ROOT_DOMAIN,
     ACME_ACCOUNT_PRIVATE_KEY: accountPrivateKeyPem,
     CLOUDFLARE_ZONE_ID: TEST_CLOUDFLARE_ZONE_ID,
     CLOUDFLARE_DNS_API_TOKEN: TEST_CLOUDFLARE_DNS_API_TOKEN,
@@ -1025,18 +998,7 @@ function createMockAcmeAndDnsFixture(
 // ---------------------------------------------------------------------------
 
 describe("verifyAcmeBearerAuth", () => {
-  it("fails fast when configured ACME_API_TOKEN is empty or shorter than 32 characters", () => {
-    expect(() => verifyAcmeBearerAuth(undefined, "")).toThrow(
-      "ACME_API_TOKEN must be at least 32 characters",
-    );
-    expect(() => verifyAcmeBearerAuth(`Bearer ${"a".repeat(31)}`, "a".repeat(31))).toThrow(
-      "ACME_API_TOKEN must be at least 32 characters",
-    );
-  });
-
-  it("accepts an exact matching Bearer token with >= 32 characters", () => {
-    const minLengthToken = "x".repeat(32);
-    expect(verifyAcmeBearerAuth(`Bearer ${minLengthToken}`, minLengthToken)).toBe(true);
+  it("accepts an exact matching Bearer token", () => {
     expect(verifyAcmeBearerAuth(`Bearer ${TEST_ACME_API_TOKEN}`, TEST_ACME_API_TOKEN)).toBe(true);
   });
 
@@ -1071,79 +1033,105 @@ describe("verifyAcmeBearerAuth", () => {
 
 describe("parseAcmeDomainsQuery", () => {
   it("accepts apex, subdomains, wildcards, case normalization, ordered lists, and 20+ domains with no artificial upper bound", () => {
-    expect(parseAcmeDomainsQuery(new URL("https://eaimty.com/api/acme?domain=eaimty.com"))).toEqual(
-      { ok: true, domains: ["eaimty.com"] },
-    );
+    expect(
+      parseAcmeDomainsQuery(
+        new URL("https://example.org/api/acme?domain=example.org"),
+        TEST_ACME_ROOT_DOMAIN,
+      ),
+    ).toEqual({ ok: true, domains: ["example.org"] });
 
     expect(
-      parseAcmeDomainsQuery(new URL("https://eaimty.com/api/acme?domain=sub.eaimty.com")),
-    ).toEqual({ ok: true, domains: ["sub.eaimty.com"] });
+      parseAcmeDomainsQuery(
+        new URL("https://example.org/api/acme?domain=sub.example.org"),
+        TEST_ACME_ROOT_DOMAIN,
+      ),
+    ).toEqual({ ok: true, domains: ["sub.example.org"] });
 
     expect(
-      parseAcmeDomainsQuery(new URL("https://eaimty.com/api/acme?domain=a.b.c.eaimty.com")),
-    ).toEqual({ ok: true, domains: ["a.b.c.eaimty.com"] });
+      parseAcmeDomainsQuery(
+        new URL("https://example.org/api/acme?domain=a.b.c.example.org"),
+        TEST_ACME_ROOT_DOMAIN,
+      ),
+    ).toEqual({ ok: true, domains: ["a.b.c.example.org"] });
 
     expect(
-      parseAcmeDomainsQuery(new URL("https://eaimty.com/api/acme?domain=*.eaimty.com")),
-    ).toEqual({ ok: true, domains: ["*.eaimty.com"] });
+      parseAcmeDomainsQuery(
+        new URL("https://example.org/api/acme?domain=*.example.org"),
+        TEST_ACME_ROOT_DOMAIN,
+      ),
+    ).toEqual({ ok: true, domains: ["*.example.org"] });
 
     expect(
-      parseAcmeDomainsQuery(new URL("https://eaimty.com/api/acme?domain=*.sub.eaimty.com")),
-    ).toEqual({ ok: true, domains: ["*.sub.eaimty.com"] });
+      parseAcmeDomainsQuery(
+        new URL("https://example.org/api/acme?domain=*.sub.example.org"),
+        TEST_ACME_ROOT_DOMAIN,
+      ),
+    ).toEqual({ ok: true, domains: ["*.sub.example.org"] });
 
     expect(
       parseAcmeDomainsQuery(
         new URL(
-          "https://eaimty.com/api/acme?domain=SUB.EAIMTY.COM&domain=*.API.EAIMTY.COM&domain=eaimty.com",
+          "https://example.org/api/acme?domain=SUB.EXAMPLE.ORG&domain=*.API.EXAMPLE.ORG&domain=example.org",
         ),
+        TEST_ACME_ROOT_DOMAIN,
       ),
-    ).toEqual({ ok: true, domains: ["sub.eaimty.com", "*.api.eaimty.com", "eaimty.com"] });
+    ).toEqual({ ok: true, domains: ["sub.example.org", "*.api.example.org", "example.org"] });
 
     // Max valid 63-character label and exact 237-character base domain (_acme-challenge.<base> === 253)
     const maxLabel = "a".repeat(63);
     expect(
-      parseAcmeDomainsQuery(new URL(`https://eaimty.com/api/acme?domain=${maxLabel}.eaimty.com`)),
-    ).toEqual({ ok: true, domains: [`${maxLabel}.eaimty.com`] });
+      parseAcmeDomainsQuery(
+        new URL(`https://example.org/api/acme?domain=${maxLabel}.example.org`),
+        TEST_ACME_ROOT_DOMAIN,
+      ),
+    ).toEqual({ ok: true, domains: [`${maxLabel}.example.org`] });
 
-    // 63 + 1 + 63 + 1 + 63 + 1 + 34 + 1 + 10 ("eaimty.com") = 237 characters exactly
-    const maxLengthBaseDomain = `${"a".repeat(63)}.${"b".repeat(63)}.${"c".repeat(63)}.${"d".repeat(34)}.${ACME_ROOT_DOMAIN}`;
+    // 63 + 1 + 63 + 1 + 63 + 1 + 33 + 1 + 11 ("example.org") = 237 characters exactly
+    const maxLengthBaseDomain = `${"a".repeat(63)}.${"b".repeat(63)}.${"c".repeat(63)}.${"d".repeat(33)}.${TEST_ACME_ROOT_DOMAIN}`;
     expect(maxLengthBaseDomain.length).toBe(237);
     expect(`_acme-challenge.${maxLengthBaseDomain}`.length).toBe(253);
     expect(
-      parseAcmeDomainsQuery(new URL(`https://eaimty.com/api/acme?domain=${maxLengthBaseDomain}`)),
+      parseAcmeDomainsQuery(
+        new URL(`https://example.org/api/acme?domain=${maxLengthBaseDomain}`),
+        TEST_ACME_ROOT_DOMAIN,
+      ),
     ).toEqual({ ok: true, domains: [maxLengthBaseDomain] });
     expect(
-      parseAcmeDomainsQuery(new URL(`https://eaimty.com/api/acme?domain=*.${maxLengthBaseDomain}`)),
+      parseAcmeDomainsQuery(
+        new URL(`https://example.org/api/acme?domain=*.${maxLengthBaseDomain}`),
+        TEST_ACME_ROOT_DOMAIN,
+      ),
     ).toEqual({ ok: true, domains: [`*.${maxLengthBaseDomain}`] });
 
     // 20 domains proving no artificial cap and exact order preservation
     const twentyDomains = [
-      "eaimty.com",
-      "*.eaimty.com",
-      ...Array.from({ length: 18 }, (_, index) => `svc-${index + 1}.eaimty.com`),
+      "example.org",
+      "*.example.org",
+      ...Array.from({ length: 18 }, (_, index) => `svc-${index + 1}.example.org`),
     ];
-    const queryUrl = new URL("https://eaimty.com/api/acme");
+    const queryUrl = new URL("https://example.org/api/acme");
     for (const domain of twentyDomains) {
       queryUrl.searchParams.append("domain", domain);
     }
-    expect(parseAcmeDomainsQuery(queryUrl)).toEqual({ ok: true, domains: twentyDomains });
+    expect(parseAcmeDomainsQuery(queryUrl, TEST_ACME_ROOT_DOMAIN)).toEqual({
+      ok: true,
+      domains: twentyDomains,
+    });
   });
 
   it("rejects unknown query parameters, missing/empty values, comma lists, duplicates, spoofing, invalid wildcards, and invalid DNS labels/lengths", () => {
-    expect(parseAcmeDomainsQuery(new URL("https://eaimty.com/api/acme"))).toEqual({
+    expect(
+      parseAcmeDomainsQuery(new URL("https://example.org/api/acme"), TEST_ACME_ROOT_DOMAIN),
+    ).toEqual({
       ok: false,
       error: "At least one domain query parameter is required",
     });
 
     expect(
-      parseAcmeDomainsQuery(new URL("https://eaimty.com/api/acme?domains=eaimty.com")),
-    ).toEqual({
-      ok: false,
-      error: "Only the domain query parameter is supported",
-    });
-
-    expect(
-      parseAcmeDomainsQuery(new URL("https://eaimty.com/api/acme?domain=eaimty.com&extra=1")),
+      parseAcmeDomainsQuery(
+        new URL("https://example.org/api/acme?domains=example.org"),
+        TEST_ACME_ROOT_DOMAIN,
+      ),
     ).toEqual({
       ok: false,
       error: "Only the domain query parameter is supported",
@@ -1151,64 +1139,78 @@ describe("parseAcmeDomainsQuery", () => {
 
     expect(
       parseAcmeDomainsQuery(
-        new URL("https://eaimty.com/api/acme?domain=eaimty.com&domain=EAIMTY.COM"),
+        new URL("https://example.org/api/acme?domain=example.org&extra=1"),
+        TEST_ACME_ROOT_DOMAIN,
       ),
     ).toEqual({
       ok: false,
-      error: "Duplicate domain: eaimty.com",
+      error: "Only the domain query parameter is supported",
     });
 
     expect(
       parseAcmeDomainsQuery(
-        new URL("https://eaimty.com/api/acme?domain=*.sub.eaimty.com&domain=*.SUB.EAIMTY.COM"),
+        new URL("https://example.org/api/acme?domain=example.org&domain=EXAMPLE.ORG"),
+        TEST_ACME_ROOT_DOMAIN,
       ),
     ).toEqual({
       ok: false,
-      error: "Duplicate domain: *.sub.eaimty.com",
+      error: "Duplicate domain: example.org",
     });
 
-    expect(parseAcmeDomainsQuery(new URL("https://eaimty.com/api/acme?domain="))).toEqual({
+    expect(
+      parseAcmeDomainsQuery(
+        new URL("https://example.org/api/acme?domain=*.sub.example.org&domain=*.SUB.EXAMPLE.ORG"),
+        TEST_ACME_ROOT_DOMAIN,
+      ),
+    ).toEqual({
+      ok: false,
+      error: "Duplicate domain: *.sub.example.org",
+    });
+
+    expect(
+      parseAcmeDomainsQuery(new URL("https://example.org/api/acme?domain="), TEST_ACME_ROOT_DOMAIN),
+    ).toEqual({
       ok: false,
       error: "Domain query parameter must not be empty",
     });
 
-    // 63 + 1 + 63 + 1 + 63 + 1 + 35 + 1 + 10 = 238 characters (_acme-challenge.<base> === 254 > 253)
-    const tooLongBaseDomain = `${"a".repeat(63)}.${"b".repeat(63)}.${"c".repeat(63)}.${"d".repeat(35)}.${ACME_ROOT_DOMAIN}`;
+    // 63 + 1 + 63 + 1 + 63 + 1 + 34 + 1 + 11 = 238 characters (_acme-challenge.<base> === 254 > 253)
+    const tooLongBaseDomain = `${"a".repeat(63)}.${"b".repeat(63)}.${"c".repeat(63)}.${"d".repeat(34)}.${TEST_ACME_ROOT_DOMAIN}`;
     expect(tooLongBaseDomain.length).toBe(238);
     expect(`_acme-challenge.${tooLongBaseDomain}`.length).toBe(254);
 
     const invalidDomainInputs: readonly string[] = [
       "",
-      "eaimty.com,a.eaimty.com",
-      "evileaimty.com",
-      "not-eaimty.com",
-      "eaimty.com.evil.com",
-      "*.evileaimty.com",
+      "example.org,a.example.org",
+      "evilexample.org",
+      "not-example.org",
+      "example.org.evil.com",
+      "*.evilexample.org",
       "*",
       "*.",
-      "*.com",
-      "*.*.eaimty.com",
-      "foo*.eaimty.com",
-      "sub.*.eaimty.com",
-      "_acme-challenge.eaimty.com",
-      ".eaimty.com",
-      "eaimty.com.",
-      "a..eaimty.com",
-      "-sub.eaimty.com",
-      "sub-.eaimty.com",
-      " eaimty.com",
-      "eaimty.com ",
-      "sub domain.eaimty.com",
-      "\u212A.eaimty.com",
-      "café.eaimty.com",
-      `${"a".repeat(64)}.eaimty.com`,
+      "*.org",
+      "*.*.example.org",
+      "foo*.example.org",
+      "sub.*.example.org",
+      "_acme-challenge.example.org",
+      ".example.org",
+      "example.org.",
+      "a..example.org",
+      "-sub.example.org",
+      "sub-.example.org",
+      " example.org",
+      "example.org ",
+      "sub domain.example.org",
+      "\u212A.example.org",
+      "café.example.org",
+      `${"a".repeat(64)}.example.org`,
       tooLongBaseDomain,
     ];
 
     for (const invalidDomain of invalidDomainInputs) {
-      const url = new URL("https://eaimty.com/api/acme");
+      const url = new URL("https://example.org/api/acme");
       url.searchParams.append("domain", invalidDomain);
-      const parsed = parseAcmeDomainsQuery(url);
+      const parsed = parseAcmeDomainsQuery(url, TEST_ACME_ROOT_DOMAIN);
       expect(parsed.ok, `expected rejection for "${invalidDomain}"`).toBe(false);
     }
   });
@@ -1225,7 +1227,7 @@ describe("issueAcmeCertificate", () => {
     const fixture = createMockAcmeAndDnsFixture();
     const sleepCalls: number[] = [];
 
-    const result = await issueAcmeCertificate(env, ["eaimty.com", "*.eaimty.com"], {
+    const result = await issueAcmeCertificate(env, ["example.org", "*.example.org"], {
       fetchFn: fixture.fetchFn,
       sleep: async (ms) => {
         sleepCalls.push(ms);
@@ -1235,7 +1237,7 @@ describe("issueAcmeCertificate", () => {
     });
 
     // Returned certificate bundle and PEM normalization (CRLF -> LF with single trailing \n)
-    expect(result.domains).toEqual(["eaimty.com", "*.eaimty.com"]);
+    expect(result.domains).toEqual(["example.org", "*.example.org"]);
     expect(result.certificate).toBe(SAMPLE_CERT_CHAIN_LF);
     expect(result.certificate).not.toContain("\r");
     expect(result.certificate.endsWith("\n")).toBe(true);
@@ -1243,7 +1245,7 @@ describe("issueAcmeCertificate", () => {
 
     // Returned private key is valid PKCS#8 P-384 PEM matching the CSR's public key
     const importedIssuedKey = await importAcmeAccountKey(result.privateKey);
-    expect(fixture.csrDomains).toEqual(["eaimty.com", "*.eaimty.com"]);
+    expect(fixture.csrDomains).toEqual(["example.org", "*.example.org"]);
     expect(fixture.csrPublicJwk).toEqual(importedIssuedKey.publicJwk);
 
     // Nonce chaining & JWS header/payload invariants
@@ -1265,10 +1267,10 @@ describe("issueAcmeCertificate", () => {
     }
     expect(fixture.certificateAcceptHeader).toBe("application/pem-certificate-chain");
 
-    // Two distinct TXT records created on _acme-challenge.eaimty.com before propagation sleep
+    // Two distinct TXT records created on _acme-challenge.example.org before propagation sleep
     expect(fixture.createdDnsRecords.length).toBe(2);
-    expect(fixture.createdDnsRecords[0]?.name).toBe("_acme-challenge.eaimty.com");
-    expect(fixture.createdDnsRecords[1]?.name).toBe("_acme-challenge.eaimty.com");
+    expect(fixture.createdDnsRecords[0]?.name).toBe("_acme-challenge.example.org");
+    expect(fixture.createdDnsRecords[1]?.name).toBe("_acme-challenge.example.org");
     expect(fixture.createdDnsRecords[0]?.id).not.toBe(fixture.createdDnsRecords[1]?.id);
     expect(fixture.createdDnsRecords[0]?.content).not.toBe(fixture.createdDnsRecords[1]?.content);
     expect(fixture.createdDnsRecords[0]?.ttl).toBe(60);
@@ -1297,11 +1299,11 @@ describe("issueAcmeCertificate", () => {
       badNonceFailureCount: 2,
     });
 
-    const result = await issueAcmeCertificate(env, ["eaimty.com"], {
+    const result = await issueAcmeCertificate(env, ["example.org"], {
       fetchFn: retryFixture.fetchFn,
       sleep: async () => undefined,
     });
-    expect(result.domains).toEqual(["eaimty.com"]);
+    expect(result.domains).toEqual(["example.org"]);
     expect(
       retryFixture.verifiedJwsRequests.filter((entry) => entry.url === TEST_ACME_NEW_ORDER_URL)
         .length,
@@ -1315,7 +1317,7 @@ describe("issueAcmeCertificate", () => {
     });
 
     await expect(
-      issueAcmeCertificate(env, ["eaimty.com"], {
+      issueAcmeCertificate(env, ["example.org"], {
         fetchFn: exhaustedFixture.fetchFn,
         sleep: async () => undefined,
       }),
@@ -1337,14 +1339,14 @@ describe("issueAcmeCertificate", () => {
     });
     const sleepCalls: number[] = [];
 
-    const result = await issueAcmeCertificate(env, ["eaimty.com"], {
+    const result = await issueAcmeCertificate(env, ["example.org"], {
       fetchFn: fixture.fetchFn,
       sleep: async (ms) => {
         sleepCalls.push(ms);
       },
     });
 
-    expect(result.domains).toEqual(["eaimty.com"]);
+    expect(result.domains).toEqual(["example.org"]);
     expect(result.certificate).toBe(SAMPLE_CERT_CHAIN_LF);
     expect(fixture.createdDnsRecords.length).toBe(0);
     expect(fixture.deletedDnsRecordIds.length).toBe(0);
@@ -1370,7 +1372,7 @@ describe("issueAcmeCertificate", () => {
     });
     const sleepCalls: number[] = [];
 
-    const result = await issueAcmeCertificate(env, ["eaimty.com"], {
+    const result = await issueAcmeCertificate(env, ["example.org"], {
       fetchFn: fixture.fetchFn,
       sleep: async (ms) => {
         sleepCalls.push(ms);
@@ -1400,7 +1402,7 @@ describe("issueAcmeCertificate", () => {
     });
 
     await expect(
-      issueAcmeCertificate(env, ["eaimty.com"], {
+      issueAcmeCertificate(env, ["example.org"], {
         fetchFn: fixture.fetchFn,
         sleep: async () => undefined,
       }),
@@ -1420,13 +1422,13 @@ describe("issueAcmeCertificate", () => {
         {
           status: "invalid",
           retryAfter: null,
-          errorDetail: "DNS problem: NXDOMAIN looking up TXT for _acme-challenge.eaimty.com",
+          errorDetail: "DNS problem: NXDOMAIN looking up TXT for _acme-challenge.example.org",
         },
       ],
     });
 
     await expect(
-      issueAcmeCertificate(env, ["eaimty.com", "*.eaimty.com"], {
+      issueAcmeCertificate(env, ["example.org", "*.example.org"], {
         fetchFn: fixture.fetchFn,
         sleep: async () => undefined,
       }),
@@ -1452,7 +1454,7 @@ describe("issueAcmeCertificate", () => {
     });
 
     await expect(
-      issueAcmeCertificate(env, ["eaimty.com"], {
+      issueAcmeCertificate(env, ["example.org"], {
         fetchFn: fixture.fetchFn,
         sleep: async () => undefined,
         maxPollAttempts: 3,
@@ -1481,7 +1483,7 @@ describe("issueAcmeCertificate", () => {
       });
 
       await expect(
-        issueAcmeCertificate(env, ["eaimty.com", "*.eaimty.com"], {
+        issueAcmeCertificate(env, ["example.org", "*.example.org"], {
           fetchFn: fixture.fetchFn,
           sleep: async () => undefined,
         }),
@@ -1514,12 +1516,12 @@ describe("issueAcmeCertificate", () => {
         cloudflareDeleteFailMode: deleteFailMode,
       });
 
-      const result = await issueAcmeCertificate(env, ["eaimty.com"], {
+      const result = await issueAcmeCertificate(env, ["example.org"], {
         fetchFn: fixture.fetchFn,
         sleep: async () => undefined,
       });
 
-      expect(result.domains).toEqual(["eaimty.com"]);
+      expect(result.domains).toEqual(["example.org"]);
       expect(result.certificate).toBe(SAMPLE_CERT_CHAIN_LF);
       expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
 
@@ -1551,7 +1553,7 @@ describe("issueAcmeCertificate", () => {
     });
 
     await expect(
-      issueAcmeCertificate(env, ["eaimty.com"], {
+      issueAcmeCertificate(env, ["example.org"], {
         fetchFn: fixture.fetchFn,
         sleep: async () => undefined,
       }),
@@ -1576,7 +1578,7 @@ describe("issueAcmeCertificate", () => {
 
     let caught: unknown;
     try {
-      await issueAcmeCertificate(env, ["eaimty.com", "*.eaimty.com"], {
+      await issueAcmeCertificate(env, ["example.org", "*.example.org"], {
         fetchFn: fixture.fetchFn,
         sleep: async () => undefined,
       });
@@ -1634,7 +1636,7 @@ describe("issueAcmeCertificate", () => {
       });
 
       await expect(
-        issueAcmeCertificate(env, ["eaimty.com"], {
+        issueAcmeCertificate(env, ["example.org"], {
           fetchFn: fixture.fetchFn,
           sleep: async () => undefined,
         }),
@@ -1659,7 +1661,7 @@ describe("issueAcmeCertificate", () => {
     });
 
     await expect(
-      issueAcmeCertificate(env, ["eaimty.com"], {
+      issueAcmeCertificate(env, ["example.org"], {
         fetchFn: bodyReadFixture.fetchFn,
         sleep: async () => undefined,
       }),
@@ -1683,12 +1685,12 @@ describe("issueAcmeCertificate", () => {
     // 1. Mismatched order.identifiers (extra or substituted identifier)
     const mismatchedOrderFixture = createMockAcmeAndDnsFixture({
       overrideOrderIdentifiers: [
-        { type: "dns", value: "staging.eaimty.com" },
-        { type: "dns", value: "prod.eaimty.com" },
+        { type: "dns", value: "staging.example.org" },
+        { type: "dns", value: "prod.example.org" },
       ],
     });
     await expect(
-      issueAcmeCertificate(env, ["staging.eaimty.com"], {
+      issueAcmeCertificate(env, ["staging.example.org"], {
         fetchFn: mismatchedOrderFixture.fetchFn,
         sleep: async () => undefined,
       }),
@@ -1707,7 +1709,7 @@ describe("issueAcmeCertificate", () => {
       hasEmptyOrderAuthorizations: true,
     });
     await expect(
-      issueAcmeCertificate(env, ["eaimty.com"], {
+      issueAcmeCertificate(env, ["example.org"], {
         fetchFn: emptyAuthzFixture.fetchFn,
         sleep: async () => undefined,
       }),
@@ -1725,7 +1727,7 @@ describe("issueAcmeCertificate", () => {
       initialOrderStatus: "processing",
     });
     await expect(
-      issueAcmeCertificate(env, ["eaimty.com"], {
+      issueAcmeCertificate(env, ["example.org"], {
         fetchFn: initialProcessingFixture.fetchFn,
         sleep: async () => undefined,
       }),
@@ -1743,7 +1745,7 @@ describe("issueAcmeCertificate", () => {
       preFinalizePollSteps: [{ status: "processing", retryAfter: null, errorDetail: null }],
     });
     await expect(
-      issueAcmeCertificate(env, ["eaimty.com"], {
+      issueAcmeCertificate(env, ["example.org"], {
         fetchFn: polledProcessingFixture.fetchFn,
         sleep: async () => undefined,
       }),
@@ -1762,11 +1764,11 @@ describe("issueAcmeCertificate", () => {
       const unrequestedSubdomainFixture = createMockAcmeAndDnsFixture({
         hasPreValidatedAuthorizations,
         initialOrderStatus: hasPreValidatedAuthorizations ? "ready" : "pending",
-        overrideAuthorizationIdentifierValue: "prod.eaimty.com",
+        overrideAuthorizationIdentifierValue: "prod.example.org",
       });
 
       await expect(
-        issueAcmeCertificate(env, ["staging.eaimty.com"], {
+        issueAcmeCertificate(env, ["staging.example.org"], {
           fetchFn: unrequestedSubdomainFixture.fetchFn,
           sleep: async () => undefined,
         }),
@@ -1775,18 +1777,18 @@ describe("issueAcmeCertificate", () => {
           error instanceof AcmeUpstreamError &&
           error.service === "acme" &&
           error.status === 502 &&
-          error.message.includes("prod.eaimty.com"),
+          error.message.includes("prod.example.org"),
       );
       expect(unrequestedSubdomainFixture.createdDnsRecords.length).toBe(0);
     }
 
     // 5. Invalid RFC 8555 §7.1.4 wildcard authorization carrying "*." inside identifier.value
     const invalidWildcardAuthzFixture = createMockAcmeAndDnsFixture({
-      overrideAuthorizationIdentifierValue: "*.eaimty.com",
+      overrideAuthorizationIdentifierValue: "*.example.org",
       overrideAuthorizationWildcard: true,
     });
     await expect(
-      issueAcmeCertificate(env, ["*.eaimty.com"], {
+      issueAcmeCertificate(env, ["*.example.org"], {
         fetchFn: invalidWildcardAuthzFixture.fetchFn,
         sleep: async () => undefined,
       }),
@@ -1808,7 +1810,7 @@ describe("issueAcmeCertificate", () => {
     const duplicateAuthzUrlFixture = createMockAcmeAndDnsFixture({
       shouldDuplicateAuthorizationUrls: true,
     });
-    const dupUrlResult = await issueAcmeCertificate(env, ["eaimty.com"], {
+    const dupUrlResult = await issueAcmeCertificate(env, ["example.org"], {
       fetchFn: duplicateAuthzUrlFixture.fetchFn,
       sleep: async () => undefined,
     });
@@ -1825,7 +1827,7 @@ describe("issueAcmeCertificate", () => {
     const sharedTokenFixture = createMockAcmeAndDnsFixture({
       sharedChallengeToken: "shared-acme-dns01-token-value-for-both-authorizations",
     });
-    const sharedTokenResult = await issueAcmeCertificate(env, ["eaimty.com", "*.eaimty.com"], {
+    const sharedTokenResult = await issueAcmeCertificate(env, ["example.org", "*.example.org"], {
       fetchFn: sharedTokenFixture.fetchFn,
       sleep: async () => undefined,
     });
@@ -1844,7 +1846,7 @@ describe("issueAcmeCertificate", () => {
     });
     const sharedChallengeUrlResult = await issueAcmeCertificate(
       env,
-      ["eaimty.com", "*.eaimty.com"],
+      ["example.org", "*.example.org"],
       {
         fetchFn: sharedChallengeUrlFixture.fetchFn,
         sleep: async () => undefined,
@@ -1910,7 +1912,7 @@ describe("issueAcmeCertificate", () => {
       });
 
       await expect(
-        issueAcmeCertificate(env, ["eaimty.com"], {
+        issueAcmeCertificate(env, ["example.org"], {
           fetchFn: fixture.fetchFn,
           sleep: async () => undefined,
         }),
@@ -1926,99 +1928,29 @@ describe("issueAcmeCertificate", () => {
     }
   });
 
-  it("fails fast on invalid lazy Cloudflare.Env bindings and empty domains without issuing network requests or leaking secrets", async () => {
-    const accountKeyPem = await generateP384AccountKeyPem();
+  it("fails fast on an invalid ACME_ACCOUNT_PRIVATE_KEY before issuing network requests and without leaking key material", async () => {
     let fetchCallCount = 0;
     const countingFetch: FetchFn = async () => {
       fetchCallCount += 1;
-      throw new Error("fetchFn must not be called when config validation fails");
+      throw new Error("fetchFn must not be called when account key import fails");
     };
 
-    const invalidCases: readonly {
-      readonly label: string;
-      readonly env: Cloudflare.Env;
-      readonly domains: readonly string[];
-      readonly secretToHide: string;
-    }[] = [
-      {
-        label: "empty domains",
-        env: createTestEnv(accountKeyPem),
-        domains: [],
-        secretToHide: TEST_CLOUDFLARE_DNS_API_TOKEN,
-      },
-      {
-        label: "http ACME_DIRECTORY_URL",
-        env: withRuntimeDirectoryUrl(
-          createTestEnv(accountKeyPem),
-          "http://acme-v02.api.letsencrypt.org/directory",
-        ),
-        domains: ["eaimty.com"],
-        secretToHide: "",
-      },
-      {
-        label: "empty ACME_DIRECTORY_URL",
-        env: withRuntimeDirectoryUrl(createTestEnv(accountKeyPem), ""),
-        domains: ["eaimty.com"],
-        secretToHide: "",
-      },
-      {
-        label: "invalid CLOUDFLARE_ZONE_ID",
-        env: createTestEnv(accountKeyPem, { CLOUDFLARE_ZONE_ID: "not-a-valid-32-char-zone-id!" }),
-        domains: ["eaimty.com"],
-        secretToHide: "not-a-valid-32-char-zone-id!",
-      },
-      {
-        label: "empty CLOUDFLARE_DNS_API_TOKEN",
-        env: createTestEnv(accountKeyPem, { CLOUDFLARE_DNS_API_TOKEN: "" }),
-        domains: ["eaimty.com"],
-        secretToHide: "",
-      },
-      {
-        label: "whitespace in CLOUDFLARE_DNS_API_TOKEN",
-        env: createTestEnv(accountKeyPem, {
-          CLOUDFLARE_DNS_API_TOKEN: "secret-token with-space-12345",
-        }),
-        domains: ["eaimty.com"],
-        secretToHide: "secret-token with-space-12345",
-      },
-      {
-        label: "control character in CLOUDFLARE_DNS_API_TOKEN",
-        env: createTestEnv(accountKeyPem, {
-          CLOUDFLARE_DNS_API_TOKEN: "secret-token\r\nInjected: yes",
-        }),
-        domains: ["eaimty.com"],
-        secretToHide: "secret-token",
-      },
-      {
-        label: "invalid ACME_ACCOUNT_PRIVATE_KEY",
-        env: createTestEnv("not-a-pem-secret-material-xyz"),
-        domains: ["eaimty.com"],
-        secretToHide: "not-a-pem-secret-material-xyz",
-      },
-    ];
-
-    for (const testCase of invalidCases) {
-      let caught: unknown;
-      try {
-        await issueAcmeCertificate(testCase.env, testCase.domains, {
-          fetchFn: countingFetch,
-          sleep: async () => undefined,
-        });
-      } catch (err) {
-        caught = err;
-      }
-
-      expect(caught, `expected rejection for ${testCase.label}`).toBeInstanceOf(Error);
-      expect(caught, `expected non-upstream Error for ${testCase.label}`).not.toBeInstanceOf(
-        AcmeUpstreamError,
-      );
-      if (caught instanceof Error && testCase.secretToHide.length > 0) {
-        expect(caught.message, `secret leaked for ${testCase.label}`).not.toContain(
-          testCase.secretToHide,
-        );
-      }
+    const invalidSecret = "not-a-pem-secret-material-xyz";
+    let caught: unknown;
+    try {
+      await issueAcmeCertificate(createTestEnv(invalidSecret), ["example.org"], {
+        fetchFn: countingFetch,
+        sleep: async () => undefined,
+      });
+    } catch (err) {
+      caught = err;
     }
 
+    expect(caught).toBeInstanceOf(Error);
+    expect(caught).not.toBeInstanceOf(AcmeUpstreamError);
+    if (caught instanceof Error) {
+      expect(caught.message).not.toContain(invalidSecret);
+    }
     expect(fetchCallCount).toBe(0);
   });
 });

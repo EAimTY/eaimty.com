@@ -2,7 +2,7 @@
  * Unit tests for shared site route helpers/predicates and strict external-boundary Valibot schemas.
  *
  * # Coverage
- * - Canonical site constants, URL/path builders, and zero-dependency route parameter predicates in `site.ts`.
+ * - Shared route constants, URL/path builders, and zero-dependency route parameter predicates in `site.ts`.
  * - Gregorian calendar date, HTTP(S) URL syntax/scheme guard, and ISO-8601 UTC timestamp validators.
  * - Strict frontmatter schemas (`LegacyCommentUserSchema`, `LegacyCommentSchema`, `PostFrontmatterSchema`, `PageFrontmatterSchema`) and `CreateCommentRequestSchema`.
  */
@@ -29,17 +29,11 @@ import {
   RESERVED_PAGE_SLUGS,
   RSS_MAX_ITEMS,
   RSS_PATH,
-  SITE_DESCRIPTION,
-  SITE_ORIGIN,
-  SITE_TITLE,
   yearPath,
 } from "./index.ts";
 
-describe("site constants and canonical path helpers", () => {
-  it("exposes expected site constants and reserved page slugs", () => {
-    expect(SITE_TITLE).toBe("EAimTY's Blog");
-    expect(SITE_ORIGIN).toBe("https://eaimty.com");
-    expect(SITE_DESCRIPTION).toBe("EAimTY's Blog");
+describe("route constants and canonical path helpers", () => {
+  it("exposes expected route constants and reserved page slugs", () => {
     expect(RSS_PATH).toBe("/rss.xml");
     expect(RSS_MAX_ITEMS).toBe(20);
     expect([...RESERVED_PAGE_SLUGS]).toEqual(["api", "assets", "rss.xml", ".well-known"]);
@@ -50,13 +44,18 @@ describe("site constants and canonical path helpers", () => {
     expect(yearPath("2024")).toBe("/2024");
     expect(pagePath("about")).toBe("/about");
 
-    expect(canonicalUrl("/")).toBe("https://eaimty.com/");
-    expect(canonicalUrl("")).toBe("https://eaimty.com/");
-    expect(canonicalUrl("///")).toBe("https://eaimty.com/");
-    expect(canonicalUrl("/2024/hello-world")).toBe("https://eaimty.com/2024/hello-world");
-    expect(canonicalUrl("/2024/hello-world/")).toBe("https://eaimty.com/2024/hello-world");
-    expect(canonicalUrl("about/")).toBe("https://eaimty.com/about");
-    expect(canonicalUrl(RSS_PATH)).toBe("https://eaimty.com/rss.xml");
+    const origin = "https://blog.example.com";
+    expect(canonicalUrl(origin, "/")).toBe("https://blog.example.com/");
+    expect(canonicalUrl(origin, "")).toBe("https://blog.example.com/");
+    expect(canonicalUrl(origin, "///")).toBe("https://blog.example.com/");
+    expect(canonicalUrl(origin, "/2024/hello-world")).toBe(
+      "https://blog.example.com/2024/hello-world",
+    );
+    expect(canonicalUrl(origin, "/2024/hello-world/")).toBe(
+      "https://blog.example.com/2024/hello-world",
+    );
+    expect(canonicalUrl(origin, "about/")).toBe("https://blog.example.com/about");
+    expect(canonicalUrl(origin, RSS_PATH)).toBe("https://blog.example.com/rss.xml");
   });
 });
 
@@ -167,10 +166,10 @@ describe("CalendarDateSchema", () => {
 describe("HttpsUrlSchema and HttpUrlSchema", () => {
   it("accepts valid HTTPS URLs including ports, IPv4, IPv6, IDN hosts, queries, and path segments", () => {
     const validHttpsUrls = [
-      "https://eaimty.com",
-      "https://eaimty.com?page=1",
-      "https://eaimty.com#top",
-      "https://eaimty.com/2024/hello?page=1#comments",
+      "https://blog.example.com",
+      "https://blog.example.com?page=1",
+      "https://blog.example.com#top",
+      "https://blog.example.com/2024/hello?page=1#comments",
       "https://secure.gravatar.com/avatar/0b7a4c2253965e346881bf944d17781f?d=retro",
       "https://bestCherish.com:8443/path",
       "https://127.0.0.1:8080/health",

@@ -160,9 +160,6 @@ function enhanceTaskCheckbox<E extends EnhanceableElement<E>>(
   inputElement: E,
   ownerDocument: EnhanceableDocument<E>,
 ): void {
-  if (inputElement.getAttribute("type")?.trim().toLowerCase() !== "checkbox") {
-    return;
-  }
   const parentElement = inputElement.parentElement;
   if (parentElement === null || inputElement.classList.contains(SR_ONLY_CLASS)) {
     return;

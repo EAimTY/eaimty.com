@@ -1,21 +1,14 @@
 /**
- * Canonical site metadata, route parameter predicates, and URL path builders.
+ * Shared route constants, route parameter predicates, and canonical URL path builders.
  *
  * # Contracts
- * - `SITE_ORIGIN` is the canonical HTTPS origin with no trailing slash.
  * - `RESERVED_PAGE_SLUGS` enumerates top-level path segments that standalone pages must never claim.
  * - `isValidYear`, `isValidSlug`, `isValidPageSlug`, and `parsePositiveInteger` provide pure zero-dependency route-parameter validation so route matchers in `src/web/` and `src/worker/` never need Valibot.
  * - `postPath`, `yearPath`, `pagePath`, and `canonicalUrl` produce canonical routes without trailing slashes, except for the root path `/`.
  *
  * # Invariants
- * - Zero runtime dependencies or platform globals: safe under `lib: ["ESNext"]` with `types: []` and safe for direct browser import.
+ * - Zero site-specific literals, runtime dependencies, or platform globals: safe under `lib: ["ESNext"]` with `types: []` and safe for direct browser import.
  */
-
-export const SITE_TITLE = "EAimTY's Blog";
-
-export const SITE_ORIGIN = "https://eaimty.com";
-
-export const SITE_DESCRIPTION = "EAimTY's Blog";
 
 export const RSS_PATH = "/rss.xml";
 
@@ -64,9 +57,9 @@ export function pagePath(slug: string): string {
   return `/${slug}`;
 }
 
-export function canonicalUrl(path: string): string {
+export function canonicalUrl(siteOrigin: string, path: string): string {
   const leadingSlashPath = path.startsWith("/") ? path : `/${path}`;
   const trimmedPath = leadingSlashPath.replace(/\/+$/, "");
   const normalizedPath = trimmedPath.length === 0 ? "/" : trimmedPath;
-  return `${SITE_ORIGIN}${normalizedPath}`;
+  return `${siteOrigin}${normalizedPath}`;
 }

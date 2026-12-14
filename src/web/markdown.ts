@@ -35,15 +35,15 @@
  *   `language-[a-z0-9-]+`. Empty `class` attributes are removed, blocking
  *   arbitrary Tailwind or custom CSS class injection from untrusted Markdown.
  * - Link `rel` policy: on every `<a>`, if `href` resolves to an `http:` or
- *   `https:` URL whose origin differs from both `window.location.origin` and
- *   `SITE_ORIGIN`, `rel="noopener noreferrer"` is set unconditionally; if `href`
- *   resolves to a same-origin (or `SITE_ORIGIN`) non-SPA Worker endpoint
- *   (`RSS_PATH` or a path whose first segment belongs to `RESERVED_PAGE_SLUGS`,
- *   i.e., `/rss.xml`, `/api`, `/api/*`, `/.well-known`, `/.well-known/*`,
- *   `/assets`, `/assets/*`), `rel="external"` is set unconditionally so
- *   `@solidjs/router` v2 bypasses SPA interception and lets the browser
- *   navigate directly to the Worker; on all other `<a>` elements, `rel` is
- *   removed.
+ *   `https:` URL whose origin differs from `window.location.origin` (or a
+ *   synthetic `.invalid` origin when running outside a browser),
+ *   `rel="noopener noreferrer"` is set unconditionally; if `href` resolves to a
+ *   same-origin non-SPA Worker endpoint (`RSS_PATH` or a path whose first
+ *   segment belongs to `RESERVED_PAGE_SLUGS`, i.e., `/rss.xml`, `/api`,
+ *   `/api/*`, `/.well-known`, `/.well-known/*`, `/assets`, `/assets/*`),
+ *   `rel="external"` is set unconditionally so `@solidjs/router` v2 bypasses
+ *   SPA interception and lets the browser navigate directly to the Worker; on
+ *   all other `<a>` elements, `rel` is removed.
  * - Image attribute invariants: on every `<img>`, `loading="lazy"`,
  *   `decoding="async"`, and `referrerpolicy="no-referrer"` are set
  *   unconditionally.
@@ -77,7 +77,9 @@ import typescript from "highlight.js/lib/languages/typescript";
 import xml from "highlight.js/lib/languages/xml";
 import yaml from "highlight.js/lib/languages/yaml";
 import { Marked } from "marked";
-import { RESERVED_PAGE_SLUGS, RSS_PATH, SITE_ORIGIN } from "../shared/site.ts";
+import { RESERVED_PAGE_SLUGS, RSS_PATH } from "../shared/site.ts";
+
+const FALLBACK_NON_BROWSER_ORIGIN = "https://blog.invalid";
 
 export interface RenderMarkdownOptions {
   readonly isComment: boolean;
@@ -298,7 +300,7 @@ function resolveCurrentOrigin(): string {
   ) {
     return window.location.origin;
   }
-  return SITE_ORIGIN;
+  return FALLBACK_NON_BROWSER_ORIGIN;
 }
 
 function resolveCurrentBaseUrl(currentOrigin: string): string {
@@ -335,7 +337,7 @@ function resolveAnchorRel(href: string): "noopener noreferrer" | "external" | nu
     if (!isHttpProtocol) {
       return null;
     }
-    const isExternalOrigin = parsedUrl.origin !== currentOrigin && parsedUrl.origin !== SITE_ORIGIN;
+    const isExternalOrigin = parsedUrl.origin !== currentOrigin;
     if (isExternalOrigin) {
       return "noopener noreferrer";
     }

@@ -6,7 +6,7 @@
  * - `fetchGitHubCommentsForIssue` cursor-paginates issue comments (permitting empty GitHub comment bodies) and maps deleted (`author: null`) users to GitHub's canonical `ghost` profile.
  * - `mergeAndSortComments` combines legacy frontmatter comments (`legacy-{i}`) and live GitHub comments (`github-{id}`), sorted chronologically ascending with deterministic tie-breaking (`legacy` before `github`, then `id`).
  * - `createGitHubComment`, `fetchGitHubUser`, and `exchangeOAuthCode` talk to GitHub REST / OAuth endpoints using lightweight structural Valibot validation on wire responses.
- * - `splitGitHubRepo` parses the operator-configured `GITHUB_REPO` binding (`<owner>/<name>`) on demand without per-request middleware.
+ * - `splitGitHubRepo` parses the operator-configured `GITHUB_REPO` binding (`<owner>/<name>`) on demand without per-request middleware, and outbound requests identify themselves via `User-Agent` from `SITE_DOMAIN`.
  * - `StoredPost` and `StoredPage` are compile-time internal dataset types cached in edge storage without runtime re-validation.
  *
  * # Ordering & Integrity Invariants
@@ -36,11 +36,13 @@ const GITHUB_GRAPHQL_URL = "https://api.github.com/graphql";
 const GITHUB_REST_API_ORIGIN = "https://api.github.com";
 const GITHUB_OAUTH_TOKEN_URL = "https://github.com/login/oauth/access_token";
 
-const GITHUB_SHARED_HEADERS: Readonly<Record<string, string>> = {
-  Accept: "application/vnd.github+json",
-  "User-Agent": "eaimty.com",
-  "X-GitHub-Api-Version": "2022-11-28",
-};
+function buildGitHubHeaders(siteDomain: string): Readonly<Record<string, string>> {
+  return {
+    Accept: "application/vnd.github+json",
+    "User-Agent": siteDomain,
+    "X-GitHub-Api-Version": "2022-11-28",
+  };
+}
 
 const GITHUB_GHOST_USER: CommentUser = {
   login: "ghost",
@@ -219,12 +221,20 @@ const OAuthTokenResponseSchema = valibot.object({
 
 export type FetchFn = typeof fetch;
 
-export type GitHubRepoEnv = Pick<Cloudflare.Env, "GITHUB_REPO">;
-export type GitHubServerEnv = Pick<Cloudflare.Env, "GITHUB_REPO" | "GITHUB_TOKEN">;
-export type GitHubOAuthEnv = Pick<
-  Cloudflare.Env,
-  "GITHUB_APP_CLIENT_ID" | "GITHUB_APP_CLIENT_SECRET"
->;
+export interface GitHubRepoEnv {
+  readonly GITHUB_REPO: string;
+  readonly SITE_DOMAIN: string;
+}
+
+export interface GitHubServerEnv extends GitHubRepoEnv {
+  readonly GITHUB_TOKEN: string;
+}
+
+export interface GitHubOAuthEnv {
+  readonly GITHUB_APP_CLIENT_ID: string;
+  readonly GITHUB_APP_CLIENT_SECRET: string;
+  readonly SITE_DOMAIN: string;
+}
 
 export class GitHubApiError extends Error {
   readonly status: number;
@@ -347,6 +357,7 @@ async function executeGraphQlQuery<
   TSchema extends valibot.BaseSchema<unknown, unknown, valibot.BaseIssue<unknown>>,
 >(
   githubToken: string,
+  siteDomain: string,
   query: string,
   variables: Readonly<Record<string, unknown>>,
   schema: TSchema,
@@ -355,7 +366,7 @@ async function executeGraphQlQuery<
   const response = await fetchFn(GITHUB_GRAPHQL_URL, {
     method: "POST",
     headers: {
-      ...GITHUB_SHARED_HEADERS,
+      ...buildGitHubHeaders(siteDomain),
       Authorization: `Bearer ${githubToken}`,
       "Content-Type": "application/json",
     },
@@ -425,6 +436,7 @@ async function fetchLabeledIssues(
   while (hasNextPage) {
     const payload = await executeGraphQlQuery(
       env.GITHUB_TOKEN,
+      env.SITE_DOMAIN,
       query,
       { owner: repoOwner, name: repoName, cursor },
       GraphQlIssuesPayloadSchema,
@@ -559,6 +571,7 @@ export async function fetchGitHubCommentsForIssue(
   while (hasNextPage) {
     const payload = await executeGraphQlQuery(
       env.GITHUB_TOKEN,
+      env.SITE_DOMAIN,
       ISSUE_COMMENTS_GRAPHQL_QUERY,
       { owner: repoOwner, name: repoName, issueNumber, cursor },
       GraphQlCommentsPayloadSchema,
@@ -656,7 +669,7 @@ export async function createGitHubComment(
   const response = await fetchFn(endpoint, {
     method: "POST",
     headers: {
-      ...GITHUB_SHARED_HEADERS,
+      ...buildGitHubHeaders(env.SITE_DOMAIN),
       Authorization: `Bearer ${userAccessToken}`,
       "Content-Type": "application/json",
     },
@@ -706,6 +719,7 @@ export async function createGitHubComment(
 
 export async function fetchGitHubUser(
   userAccessToken: string,
+  siteDomain: string,
   fetchFn: FetchFn = defaultFetch,
 ): Promise<FetchGitHubUserResult> {
   let response: Response;
@@ -713,7 +727,7 @@ export async function fetchGitHubUser(
     response = await fetchFn(`${GITHUB_REST_API_ORIGIN}/user`, {
       method: "GET",
       headers: {
-        ...GITHUB_SHARED_HEADERS,
+        ...buildGitHubHeaders(siteDomain),
         Authorization: `Bearer ${userAccessToken}`,
       },
     });
@@ -764,7 +778,7 @@ export async function exchangeOAuthCode(
     headers: {
       Accept: "application/json",
       "Content-Type": "application/json",
-      "User-Agent": "eaimty.com",
+      "User-Agent": env.SITE_DOMAIN,
     },
     body: JSON.stringify({
       client_id: env.GITHUB_APP_CLIENT_ID,

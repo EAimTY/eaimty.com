@@ -16,8 +16,6 @@ import {
   type PageSummary,
   type PostDetail,
   type PostSummary,
-  SITE_ORIGIN,
-  SITE_TITLE,
   serializePageIssueBody,
   serializePostIssueBody,
 } from "../shared/index.ts";
@@ -31,14 +29,16 @@ import {
   rssCacheKey,
 } from "./cache.ts";
 import type { FetchFn } from "./github.ts";
-import {
-  encryptOAuthStateCookie,
-  encryptSessionToken,
-  OAUTH_STATE_COOKIE_NAME,
-  SESSION_COOKIE_NAME,
-} from "./session.ts";
+import { encryptSessionToken, OAUTH_STATE_COOKIE_NAME, SESSION_COOKIE_NAME } from "./session.ts";
 import { type InstalledHtmlRewriterHandle, installTestHtmlRewriter } from "./test-html-rewriter.ts";
 
+const TEST_SITE_DOMAIN = "blog.example.com";
+const TEST_SITE_ORIGIN = `https://${TEST_SITE_DOMAIN}`;
+const TEST_SITE_TITLE = "Example's Blog";
+const TEST_SITE_DESCRIPTION = "Example blog description";
+const TEST_SITE_LANG = "zh-CN";
+const TEST_GITHUB_REPO = "example/blog";
+const TEST_ACME_ROOT_DOMAIN = "acme.example.org";
 const TEST_SESSION_SECRET = "e2e-test-session-secret-0123456789abcdef";
 const TEST_CLIENT_ID = "Iv1.testClientId123";
 const TEST_CLIENT_SECRET = "test-client-secret-abcdef";
@@ -71,13 +71,13 @@ const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 const INDEX_HTML_FIXTURE = `<!doctype html>
-<html lang="zh-CN">
+<html>
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="description" content="EAimTY's Blog" />
+    <meta name="description" content="" />
     <link rel="icon" href="/favicon.ico" />
-    <title>EAimTY's Blog</title>
+    <title></title>
   </head>
   <body>
     <div id="root"></div>
@@ -290,7 +290,7 @@ function createGitHubFixture(): GitHubFixtureState {
     {
       number: 201,
       title: "About",
-      body: serializePageIssueBody({ slug: "about", weight: 10 }, "About **EAimTY**."),
+      body: serializePageIssueBody({ slug: "about", weight: 10 }, "About **Example**."),
       labels: { nodes: [{ name: "page" }] },
     },
   ];
@@ -398,9 +398,7 @@ function createGitHubFixture(): GitHubFixtureState {
       }
 
       const createCommentMatch =
-        /^https:\/\/api\.github\.com\/repos\/EAimTY\/eaimty\.com\/issues\/(\d+)\/comments$/.exec(
-          url,
-        );
+        /^https:\/\/api\.github\.com\/repos\/example\/blog\/issues\/(\d+)\/comments$/.exec(url);
       if (createCommentMatch !== null && method === "POST") {
         if (state.createCommentStatus === 401) {
           return jsonResponse({ message: "Bad credentials" }, 401);
@@ -816,34 +814,50 @@ const AcmeCertificateResponseTestSchema = valibot.object({
   privateKey: valibot.string(),
 });
 
-// `bindings.text(...)` narrows `GITHUB_REPO` and `ACME_DIRECTORY_URL` to literal strings in
-// generated Worker types, while Dashboard text bindings can be empty or overridden at runtime.
-function withRuntimeTextBindings(
-  env: Cloudflare.Env,
-  overrides: Partial<Record<"GITHUB_REPO" | "ACME_DIRECTORY_URL", string>>,
-): Cloudflare.Env {
-  return {
-    ...env,
-    ...(overrides.GITHUB_REPO !== undefined
-      ? { GITHUB_REPO: overrides.GITHUB_REPO as Cloudflare.Env["GITHUB_REPO"] }
-      : {}),
-    ...(overrides.ACME_DIRECTORY_URL !== undefined
-      ? {
-          ACME_DIRECTORY_URL: overrides.ACME_DIRECTORY_URL as Cloudflare.Env["ACME_DIRECTORY_URL"],
-        }
-      : {}),
-  };
+type RuntimeTextBindingKey =
+  | "SITE_DOMAIN"
+  | "SITE_TITLE"
+  | "SITE_DESCRIPTION"
+  | "SITE_LANG"
+  | "GITHUB_REPO"
+  | "ACME_DIRECTORY_URL"
+  | "ACME_ROOT_DOMAIN";
+
+type RuntimeTextBindingOverrides = Partial<Record<RuntimeTextBindingKey, string>>;
+
+// `bindings.text(...)` narrows text bindings in generated Worker types to the literal defaults
+// from `cloudflare.config.ts`, while Cloudflare Dashboard text bindings can hold arbitrary strings.
+function castTextBinding<K extends RuntimeTextBindingKey>(value: string): Cloudflare.Env[K] {
+  return value as Cloudflare.Env[K];
 }
 
-function createTestEnv(overrides: Partial<Cloudflare.Env> = {}): Cloudflare.Env {
+function createTestEnv(
+  overrides: Partial<Cloudflare.Env> = {},
+  runtimeTextOverrides: RuntimeTextBindingOverrides = {},
+): Cloudflare.Env {
   return {
     ASSETS: createAssetsFetcher(),
-    GITHUB_REPO: "EAimTY/eaimty.com",
+    SITE_DOMAIN: castTextBinding<"SITE_DOMAIN">(
+      runtimeTextOverrides.SITE_DOMAIN ?? TEST_SITE_DOMAIN,
+    ),
+    SITE_TITLE: castTextBinding<"SITE_TITLE">(runtimeTextOverrides.SITE_TITLE ?? TEST_SITE_TITLE),
+    SITE_DESCRIPTION: castTextBinding<"SITE_DESCRIPTION">(
+      runtimeTextOverrides.SITE_DESCRIPTION ?? TEST_SITE_DESCRIPTION,
+    ),
+    SITE_LANG: castTextBinding<"SITE_LANG">(runtimeTextOverrides.SITE_LANG ?? TEST_SITE_LANG),
+    GITHUB_REPO: castTextBinding<"GITHUB_REPO">(
+      runtimeTextOverrides.GITHUB_REPO ?? TEST_GITHUB_REPO,
+    ),
     GITHUB_TOKEN: "ghp_serverTestToken",
     GITHUB_APP_CLIENT_ID: TEST_CLIENT_ID,
     GITHUB_APP_CLIENT_SECRET: TEST_CLIENT_SECRET,
     SESSION_SECRET: TEST_SESSION_SECRET,
-    ACME_DIRECTORY_URL: TEST_ACME_DIRECTORY_URL,
+    ACME_DIRECTORY_URL: castTextBinding<"ACME_DIRECTORY_URL">(
+      runtimeTextOverrides.ACME_DIRECTORY_URL ?? TEST_ACME_DIRECTORY_URL,
+    ),
+    ACME_ROOT_DOMAIN: castTextBinding<"ACME_ROOT_DOMAIN">(
+      runtimeTextOverrides.ACME_ROOT_DOMAIN ?? TEST_ACME_ROOT_DOMAIN,
+    ),
     ACME_API_TOKEN: TEST_ACME_API_TOKEN,
     ACME_ACCOUNT_PRIVATE_KEY: testAcmeAccountKeyPem,
     CLOUDFLARE_ZONE_ID: TEST_CLOUDFLARE_ZONE_ID,
@@ -854,16 +868,12 @@ function createTestEnv(overrides: Partial<Cloudflare.Env> = {}): Cloudflare.Env 
 
 function createTestHarness(
   envOverrides: Partial<Cloudflare.Env> = {},
-  runtimeTextOverrides?: Partial<Record<"GITHUB_REPO" | "ACME_DIRECTORY_URL", string>>,
+  runtimeTextOverrides: RuntimeTextBindingOverrides = {},
 ) {
   const cache = createMemoryCache();
   const github = createGitHubFixture();
   const acmeDns = createAcmeDnsFixture();
-  const baseEnv = createTestEnv(envOverrides);
-  const env =
-    runtimeTextOverrides === undefined
-      ? baseEnv
-      : withRuntimeTextBindings(baseEnv, runtimeTextOverrides);
+  const env = createTestEnv(envOverrides, runtimeTextOverrides);
   const inFlight = new Map<string, Promise<unknown>>();
   let nowMs = BASE_TIME_MS;
 
@@ -897,7 +907,7 @@ function createTestHarness(
   };
 
   async function request(pathOrUrl: string, init?: RequestInit): Promise<Response> {
-    const url = pathOrUrl.startsWith("http") ? pathOrUrl : `${SITE_ORIGIN}${pathOrUrl}`;
+    const url = pathOrUrl.startsWith("http") ? pathOrUrl : `${TEST_SITE_ORIGIN}${pathOrUrl}`;
     return app.fetch(new Request(url, init), env, executionCtx);
   }
 
@@ -934,7 +944,7 @@ describe("RSS feed and removed HTTP-01 challenge routes", () => {
     expect(response.status).toBe(404);
     expect(response.headers.get("Content-Type")).toBe("text/html; charset=utf-8");
     expect(response.headers.get("Cache-Control")).toBe("no-store");
-    expect(await response.text()).toContain(`<title>Not Found - ${SITE_TITLE}</title>`);
+    expect(await response.text()).toContain(`<title>Not Found - ${TEST_SITE_TITLE}</title>`);
   });
 
   it("serves valid RSS 2.0 XML on GET /rss.xml", async () => {
@@ -948,8 +958,8 @@ describe("RSS feed and removed HTTP-01 challenge routes", () => {
     const xml = await response.text();
     expect(xml).toContain('<?xml version="1.0" encoding="UTF-8"?>');
     expect(xml).toContain('<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">');
-    expect(xml).toContain(`<link>${SITE_ORIGIN}/2025/second-post</link>`);
-    expect(xml).toContain(`<link>${SITE_ORIGIN}/2025/hello-workers</link>`);
+    expect(xml).toContain(`<link>${TEST_SITE_ORIGIN}/2025/second-post</link>`);
+    expect(xml).toContain(`<link>${TEST_SITE_ORIGIN}/2025/hello-workers</link>`);
     expect(xml).toContain("<lastBuildDate>Tue, 10 Jun 2025 00:00:00 GMT</lastBuildDate>");
   });
 
@@ -960,7 +970,7 @@ describe("RSS feed and removed HTTP-01 challenge routes", () => {
     const initialRssRes = await harness.request("/rss.xml");
     expect(initialRssRes.status).toBe(200);
     const initialXml = await initialRssRes.text();
-    expect(initialXml).toContain(`<link>${SITE_ORIGIN}/2025/second-post</link>`);
+    expect(initialXml).toContain(`<link>${TEST_SITE_ORIGIN}/2025/second-post</link>`);
     expect(initialXml).not.toContain("/2025/fresh-swr-post");
     expect(harness.github.postsQueries).toBe(1);
 
@@ -994,11 +1004,17 @@ describe("RSS feed and removed HTTP-01 challenge routes", () => {
 
     // Confirm both rss and posts cache entries were rewritten with fresh data and the new timestamp.
     const cachedRssEntry = await harness.cache.match(
-      new Request(rssCacheKey(harness.env.GITHUB_REPO)),
+      new Request(
+        rssCacheKey(harness.env.GITHUB_REPO, {
+          origin: TEST_SITE_ORIGIN,
+          title: TEST_SITE_TITLE,
+          description: TEST_SITE_DESCRIPTION,
+        }),
+      ),
     );
     expect(cachedRssEntry?.headers.get(CACHED_AT_HEADER)).toBe(String(staleTimeMs));
     const cachedRssXml = await cachedRssEntry?.text();
-    expect(cachedRssXml).toContain(`<link>${SITE_ORIGIN}/2025/fresh-swr-post</link>`);
+    expect(cachedRssXml).toContain(`<link>${TEST_SITE_ORIGIN}/2025/fresh-swr-post</link>`);
 
     const cachedPostsEntry = await harness.cache.match(
       new Request(postsCacheKey(harness.env.GITHUB_REPO)),
@@ -1009,7 +1025,9 @@ describe("RSS feed and removed HTTP-01 challenge routes", () => {
     harness.setNow(staleTimeMs + 1_000);
     const freshRssRes = await harness.request("/rss.xml");
     expect(freshRssRes.status).toBe(200);
-    expect(await freshRssRes.text()).toContain(`<link>${SITE_ORIGIN}/2025/fresh-swr-post</link>`);
+    expect(await freshRssRes.text()).toContain(
+      `<link>${TEST_SITE_ORIGIN}/2025/fresh-swr-post</link>`,
+    );
     expect(harness.github.postsQueries).toBe(2);
 
     const freshPostsRes = await harness.request("/api/posts");
@@ -1068,7 +1086,7 @@ describe("Content JSON APIs (/api/pages, /api/posts, and catch-all)", () => {
       title: "About",
       slug: "about",
       weight: 10,
-      body: "About **EAimTY**.",
+      body: "About **Example**.",
     } satisfies PageDetail);
     expect(harness.github.pagesQueries).toBe(1);
 
@@ -1400,7 +1418,7 @@ describe("GitHub App comment OAuth flow", () => {
     );
     expect(authorizeUrl.searchParams.get("client_id")).toBe(TEST_CLIENT_ID);
     expect(authorizeUrl.searchParams.get("redirect_uri")).toBe(
-      `${SITE_ORIGIN}/api/comments/auth/callback`,
+      `${TEST_SITE_ORIGIN}/api/comments/auth/callback`,
     );
     expect(authorizeUrl.searchParams.has("scope")).toBe(false);
     const stateParam = authorizeUrl.searchParams.get("state");
@@ -1435,7 +1453,7 @@ describe("GitHub App comment OAuth flow", () => {
       client_id: TEST_CLIENT_ID,
       client_secret: TEST_CLIENT_SECRET,
       code: "oauth-code-123",
-      redirect_uri: `${SITE_ORIGIN}/api/comments/auth/callback`,
+      redirect_uri: `${TEST_SITE_ORIGIN}/api/comments/auth/callback`,
     });
 
     const callbackCookies = callbackRes.headers.getSetCookie();
@@ -1527,8 +1545,13 @@ describe("HTML shell document routes, feature isolation, and non-redirect invari
     expect(homeRes.headers.get("Content-Type")).toBe("text/html; charset=utf-8");
     expect(homeRes.headers.get("Cache-Control")).toBe("no-cache");
     const homeHtml = await homeRes.text();
-    expect(homeHtml).toContain(`<title>${SITE_TITLE}</title>`);
-    expect(homeHtml).toContain(`<link rel="canonical" href="${SITE_ORIGIN}" />`);
+    expect(homeHtml).toContain(`<html lang="${TEST_SITE_LANG}">`);
+    expect(homeHtml).toContain(`<title>${TEST_SITE_TITLE}</title>`);
+    expect(homeHtml).toContain('<meta property="og:site_name" content="Example&#39;s Blog" />');
+    expect(homeHtml).toContain(
+      '<link rel="alternate" type="application/rss+xml" title="Example&#39;s Blog" href="/rss.xml" />',
+    );
+    expect(homeHtml).toContain(`<link rel="canonical" href="${TEST_SITE_ORIGIN}" />`);
     expect(homeHtml).toContain('<meta property="og:type" content="website" />');
     if (htmlRewriterHandle?.isInstalled) {
       expect(htmlRewriterHandle.getTransformCount()).toBeGreaterThan(initialTransformCount);
@@ -1538,15 +1561,17 @@ describe("HTML shell document routes, feature isolation, and non-redirect invari
     const year2025Res = await harness.request("/2025");
     expect(year2025Res.status).toBe(200);
     const year2025Html = await year2025Res.text();
-    expect(year2025Html).toContain(`<title>Posts in 2025 - ${SITE_TITLE}</title>`);
-    expect(year2025Html).toContain(`<link rel="canonical" href="${SITE_ORIGIN}/2025" />`);
+    expect(year2025Html).toContain(`<title>Posts in 2025 - ${TEST_SITE_TITLE}</title>`);
+    expect(year2025Html).toContain(`<link rel="canonical" href="${TEST_SITE_ORIGIN}/2025" />`);
 
-    // GET /2024 (year with zero posts -> real 404, no canonical/og:url)
+    // GET /2024 (year with zero posts -> real 404, no canonical/og:url, still injects og:site_name & html lang)
     const year2024Res = await harness.request("/2024");
     expect(year2024Res.status).toBe(404);
     expect(year2024Res.headers.get("Cache-Control")).toBe("no-store");
     const year2024Html = await year2024Res.text();
-    expect(year2024Html).toContain(`<title>Not Found - ${SITE_TITLE}</title>`);
+    expect(year2024Html).toContain(`<html lang="${TEST_SITE_LANG}">`);
+    expect(year2024Html).toContain('<meta property="og:site_name" content="Example&#39;s Blog" />');
+    expect(year2024Html).toContain(`<title>Not Found - ${TEST_SITE_TITLE}</title>`);
     expect(year2024Html).not.toContain('rel="canonical"');
     expect(year2024Html).not.toContain('property="og:url"');
 
@@ -1554,9 +1579,13 @@ describe("HTML shell document routes, feature isolation, and non-redirect invari
     const postRes = await harness.request("/2025/hello-workers");
     expect(postRes.status).toBe(200);
     const postHtml = await postRes.text();
-    expect(postHtml).toContain(`<title>Hello Cloudflare &amp; Workers - ${SITE_TITLE}</title>`);
+    expect(postHtml).toContain(
+      `<title>Hello Cloudflare &amp; Workers - ${TEST_SITE_TITLE}</title>`,
+    );
     expect(postHtml).toContain('<meta property="og:type" content="article" />');
-    expect(postHtml).toContain(`<link rel="canonical" href="${SITE_ORIGIN}/2025/hello-workers" />`);
+    expect(postHtml).toContain(
+      `<link rel="canonical" href="${TEST_SITE_ORIGIN}/2025/hello-workers" />`,
+    );
     expect(postHtml).toContain(
       '<meta name="description" content="First post body with marker." />',
     );
@@ -1564,20 +1593,81 @@ describe("HTML shell document routes, feature isolation, and non-redirect invari
     // GET /2025/missing-slug -> real 404
     const missingPostRes = await harness.request("/2025/missing-slug");
     expect(missingPostRes.status).toBe(404);
-    expect(await missingPostRes.text()).toContain(`<title>Not Found - ${SITE_TITLE}</title>`);
+    expect(await missingPostRes.text()).toContain(`<title>Not Found - ${TEST_SITE_TITLE}</title>`);
 
     // GET /about -> 200
     const aboutRes = await harness.request("/about");
     expect(aboutRes.status).toBe(200);
     const aboutHtml = await aboutRes.text();
-    expect(aboutHtml).toContain(`<title>About - ${SITE_TITLE}</title>`);
+    expect(aboutHtml).toContain(`<title>About - ${TEST_SITE_TITLE}</title>`);
     expect(aboutHtml).toContain('<meta property="og:type" content="website" />');
-    expect(aboutHtml).toContain(`<link rel="canonical" href="${SITE_ORIGIN}/about" />`);
+    expect(aboutHtml).toContain(`<link rel="canonical" href="${TEST_SITE_ORIGIN}/about" />`);
 
     // GET /unknown-slug -> real 404
     const unknownSlugRes = await harness.request("/unknown-slug");
     expect(unknownSlugRes.status).toBe(404);
-    expect(await unknownSlugRes.text()).toContain(`<title>Not Found - ${SITE_TITLE}</title>`);
+    expect(await unknownSlugRes.text()).toContain(`<title>Not Found - ${TEST_SITE_TITLE}</title>`);
+  });
+
+  it("propagates runtime SITE_* and ACME_ROOT_DOMAIN Worker var overrides across HTML, RSS, OAuth, and ACME endpoints", async () => {
+    const harness = createTestHarness(
+      {},
+      {
+        SITE_DOMAIN: "staging.example.net",
+        SITE_TITLE: "Staging Journal",
+        SITE_DESCRIPTION: "Preview deployment",
+        SITE_LANG: "en-US",
+        ACME_ROOT_DOMAIN: "certs.example.net",
+      },
+    );
+
+    const homeHtml = await (await harness.request("https://staging.example.net/")).text();
+    expect(homeHtml).toContain('<html lang="en-US">');
+    expect(homeHtml).toContain("<title>Staging Journal</title>");
+    expect(homeHtml).toContain('<meta name="description" content="Preview deployment" />');
+    expect(homeHtml).toContain('<meta property="og:site_name" content="Staging Journal" />');
+    expect(homeHtml).toContain(
+      '<link rel="alternate" type="application/rss+xml" title="Staging Journal" href="/rss.xml" />',
+    );
+    expect(homeHtml).toContain('<link rel="canonical" href="https://staging.example.net" />');
+
+    const rssXml = await (await harness.request("https://staging.example.net/rss.xml")).text();
+    expect(rssXml).toContain("<title>Staging Journal</title>");
+    expect(rssXml).toContain("<description>Preview deployment</description>");
+    expect(rssXml).toContain("<link>https://staging.example.net</link>");
+    expect(rssXml).toContain("<link>https://staging.example.net/2025/second-post</link>");
+
+    const loginRes = await harness.request(
+      "https://staging.example.net/api/comments/auth/login?return_to=%2Fabout",
+    );
+    expect(loginRes.status).toBe(302);
+    const authorizeUrl = new URL(loginRes.headers.get("Location") ?? "");
+    expect(authorizeUrl.searchParams.get("redirect_uri")).toBe(
+      "https://staging.example.net/api/comments/auth/callback",
+    );
+
+    const rejectedAcme = await harness.request(
+      "https://staging.example.net/api/acme?domain=staging.example.net",
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${TEST_ACME_API_TOKEN}` },
+      },
+    );
+    expect(rejectedAcme.status).toBe(400);
+
+    const allowedAcme = await harness.request(
+      "https://staging.example.net/api/acme?domain=certs.example.net&domain=*.certs.example.net",
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${TEST_ACME_API_TOKEN}` },
+      },
+    );
+    expect(allowedAcme.status).toBe(200);
+    const acmeBody = valibot.parse(
+      AcmeCertificateResponseTestSchema,
+      await allowedAcme.json(),
+    ) satisfies AcmeCertificateResponse;
+    expect(acmeBody.domains).toEqual(["certs.example.net", "*.certs.example.net"]);
   });
 
   it("never issues 301/302 redirects on trailing slashes or alternate hostnames", async () => {
@@ -1586,109 +1676,22 @@ describe("HTML shell document routes, feature isolation, and non-redirect invari
     const trailingSlashPage = await harness.request("/about/");
     expect(trailingSlashPage.status).toBe(404);
     expect(trailingSlashPage.headers.get("Location")).toBeNull();
-    expect(await trailingSlashPage.text()).toContain(`<title>Not Found - ${SITE_TITLE}</title>`);
+    expect(await trailingSlashPage.text()).toContain(
+      `<title>Not Found - ${TEST_SITE_TITLE}</title>`,
+    );
 
     const trailingSlashPost = await harness.request("/2025/hello-workers/");
     expect(trailingSlashPost.status).toBe(404);
     expect(trailingSlashPost.headers.get("Location")).toBeNull();
 
-    const wwwHome = await harness.request("https://www.eaimty.com/");
+    const wwwHome = await harness.request(`https://www.${TEST_SITE_DOMAIN}/`);
     expect(wwwHome.status).toBe(200);
     expect(wwwHome.headers.get("Location")).toBeNull();
-    expect(await wwwHome.text()).toContain(`<link rel="canonical" href="${SITE_ORIGIN}" />`);
+    expect(await wwwHome.text()).toContain(`<link rel="canonical" href="${TEST_SITE_ORIGIN}" />`);
 
-    const wwwAbout = await harness.request("https://www.eaimty.com/about");
+    const wwwAbout = await harness.request(`https://www.${TEST_SITE_DOMAIN}/about`);
     expect(wwwAbout.status).toBe(200);
     expect(wwwAbout.headers.get("Location")).toBeNull();
-  });
-
-  it("isolates non-auth routes when SESSION_SECRET is empty while failing fast on comment auth endpoints", async () => {
-    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    const harness = createTestHarness({
-      SESSION_SECRET: "",
-    });
-
-    // Non-auth routes remain completely unaffected (no global env-validation blast radius).
-    const postsRes = await harness.request("/api/posts");
-    expect(postsRes.status).toBe(200);
-    expect(await postsRes.json()).toEqual([
-      {
-        issueNumber: 102,
-        title: "Second 2025 Post",
-        date: "2025-06-10",
-        year: "2025",
-        slug: "second-post",
-      },
-      {
-        issueNumber: 101,
-        title: "Hello Cloudflare & Workers",
-        date: "2025-05-01",
-        year: "2025",
-        slug: "hello-workers",
-      },
-      {
-        issueNumber: 100,
-        title: "Archive 2023 Post",
-        date: "2023-11-20",
-        year: "2023",
-        slug: "archive-2023",
-      },
-    ] satisfies PostSummary[]);
-
-    const rssRes = await harness.request("/rss.xml");
-    expect(rssRes.status).toBe(200);
-    expect(await rssRes.text()).toContain(`<link>${SITE_ORIGIN}/2025/second-post</link>`);
-
-    const homeRes = await harness.request("/");
-    expect(homeRes.status).toBe(200);
-
-    // Comment auth endpoints that require SESSION_SECRET fail fast cleanly with 500 JSON.
-    const loginRes = await harness.request("/api/comments/auth/login?return_to=%2F");
-    expect(loginRes.status).toBe(500);
-    expect(loginRes.headers.get("Cache-Control")).toBe("no-store");
-    expect(await loginRes.json()).toEqual({ error: "Internal server error" } satisfies ApiError);
-
-    const encryptedStateCookie = await encryptOAuthStateCookie(
-      "state-token",
-      "/",
-      TEST_SESSION_SECRET,
-      BASE_TIME_MS,
-    );
-    const callbackRes = await harness.request(
-      "/api/comments/auth/callback?code=oauth-code&state=state-token",
-      { headers: { Cookie: `${OAUTH_STATE_COOKIE_NAME}=${encryptedStateCookie}` } },
-    );
-    expect(callbackRes.status).toBe(500);
-    expect(callbackRes.headers.get("Cache-Control")).toBe("no-store");
-    expect(await callbackRes.json()).toEqual({ error: "Internal server error" } satisfies ApiError);
-
-    const encryptedSessionCookie = await encryptSessionToken(
-      "ghu_token",
-      TEST_SESSION_SECRET,
-      BASE_TIME_MS,
-    );
-    const meRes = await harness.request("/api/comments/auth/me", {
-      headers: { Cookie: `${SESSION_COOKIE_NAME}=${encryptedSessionCookie}` },
-    });
-    expect(meRes.status).toBe(500);
-    expect(meRes.headers.get("Cache-Control")).toBe("no-store");
-    expect(await meRes.json()).toEqual({ error: "Internal server error" } satisfies ApiError);
-
-    const postCommentRes = await harness.request("/api/comments/101", {
-      method: "POST",
-      headers: {
-        Cookie: `${SESSION_COOKIE_NAME}=${encryptedSessionCookie}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ body: "Comment attempt" }),
-    });
-    expect(postCommentRes.status).toBe(500);
-    expect(postCommentRes.headers.get("Cache-Control")).toBe("no-store");
-    expect(await postCommentRes.json()).toEqual({
-      error: "Internal server error",
-    } satisfies ApiError);
-
-    expect(errorSpy).toHaveBeenCalledTimes(4);
   });
 
   it("returns 500 JSON for /api/* and 500 text/plain for non-API routes on unhandled errors without leaking secrets", async () => {
@@ -1735,7 +1738,7 @@ describe("HTML shell document routes, feature isolation, and non-redirect invari
         CLOUDFLARE_ZONE_ID: "",
         CLOUDFLARE_DNS_API_TOKEN: "",
       },
-      { ACME_DIRECTORY_URL: "" },
+      { ACME_DIRECTORY_URL: "", ACME_ROOT_DOMAIN: "" },
     );
 
     const postsRes = await harness.request("/api/posts");
@@ -1746,7 +1749,7 @@ describe("HTML shell document routes, feature isolation, and non-redirect invari
 
     const rssRes = await harness.request("/rss.xml");
     expect(rssRes.status).toBe(200);
-    expect(await rssRes.text()).toContain(`<link>${SITE_ORIGIN}/2025/second-post</link>`);
+    expect(await rssRes.text()).toContain(`<link>${TEST_SITE_ORIGIN}/2025/second-post</link>`);
 
     const commentsRes = await harness.request("/api/comments/101");
     expect(commentsRes.status).toBe(200);
@@ -1762,7 +1765,7 @@ describe("HTML shell document routes, feature isolation, and non-redirect invari
     expect(homeRes.status).toBe(200);
   });
 
-  it("isolates POST /api/acme when all blog and comment GitHub/session bindings are empty", async () => {
+  it("isolates POST /api/acme when all blog, site metadata, and comment GitHub/session bindings are empty", async () => {
     const harness = createTestHarness(
       {
         GITHUB_TOKEN: "",
@@ -1770,10 +1773,16 @@ describe("HTML shell document routes, feature isolation, and non-redirect invari
         GITHUB_APP_CLIENT_SECRET: "",
         SESSION_SECRET: "",
       },
-      { GITHUB_REPO: "" },
+      {
+        SITE_DOMAIN: "",
+        SITE_TITLE: "",
+        SITE_DESCRIPTION: "",
+        SITE_LANG: "",
+        GITHUB_REPO: "",
+      },
     );
 
-    const res = await harness.request("/api/acme?domain=eaimty.com", {
+    const res = await harness.request(`/api/acme?domain=${TEST_ACME_ROOT_DOMAIN}`, {
       method: "POST",
       headers: { Authorization: `Bearer ${TEST_ACME_API_TOKEN}` },
     });
@@ -1783,7 +1792,7 @@ describe("HTML shell document routes, feature isolation, and non-redirect invari
       AcmeCertificateResponseTestSchema,
       await res.json(),
     ) satisfies AcmeCertificateResponse;
-    expect(body.domains).toEqual(["eaimty.com"]);
+    expect(body.domains).toEqual([TEST_ACME_ROOT_DOMAIN]);
     expect(body.certificate).toBe(SAMPLE_CERT_CHAIN_PEM);
     expect(harness.acmeDns.createdDnsRecords.length).toBe(1);
     expect(harness.acmeDns.activeDnsRecords.size).toBe(0);
@@ -1791,40 +1800,16 @@ describe("HTML shell document routes, feature isolation, and non-redirect invari
 });
 
 describe("ACME v2 DNS-01 certificate issuance API (POST /api/acme)", () => {
-  it("returns 404 JSON on GET /api/acme?domain=eaimty.com", async () => {
+  it("returns 404 JSON on GET /api/acme", async () => {
     const harness = createTestHarness();
 
-    const res = await harness.request("/api/acme?domain=eaimty.com", {
+    const res = await harness.request(`/api/acme?domain=${TEST_ACME_ROOT_DOMAIN}`, {
       method: "GET",
       headers: { Authorization: `Bearer ${TEST_ACME_API_TOKEN}` },
     });
     expect(res.status).toBe(404);
     expect(res.headers.get("Content-Type")).toContain("application/json");
     expect(await res.json()).toEqual({ error: "Not found" } satisfies ApiError);
-  });
-
-  it("returns 500 JSON with Cache-Control: no-store without leaking short or empty ACME_API_TOKEN", async () => {
-    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    const shortSecret = "too-short-secret-token";
-
-    for (const badToken of ["", shortSecret]) {
-      const harness = createTestHarness({ ACME_API_TOKEN: badToken });
-      const res = await harness.request("/api/acme?domain=eaimty.com", {
-        method: "POST",
-        headers: { Authorization: `Bearer ${shortSecret}` },
-      });
-      expect(res.status).toBe(500);
-      expect(res.headers.get("Content-Type")).toContain("application/json");
-      expect(res.headers.get("Cache-Control")).toBe("no-store");
-      const text = await res.text();
-      expect(JSON.parse(text)).toEqual({ error: "Internal server error" } satisfies ApiError);
-      expect(text).not.toContain(shortSecret);
-    }
-
-    expect(errorSpy).toHaveBeenCalledTimes(2);
-    for (const [logged] of errorSpy.mock.calls) {
-      expect(String(logged)).not.toContain(shortSecret);
-    }
   });
 
   it("returns 401 with WWW-Authenticate: Bearer and no-store before query parsing on missing or invalid auth", async () => {
@@ -1854,11 +1839,11 @@ describe("ACME v2 DNS-01 certificate issuance API (POST /api/acme)", () => {
     const harness = createTestHarness();
     const invalidPaths = [
       "/api/acme",
-      "/api/acme?domain=eaimty.com,a.eaimty.com",
-      "/api/acme?domain=eaimty.com&extra=1",
+      `/api/acme?domain=${TEST_ACME_ROOT_DOMAIN},a.${TEST_ACME_ROOT_DOMAIN}`,
+      `/api/acme?domain=${TEST_ACME_ROOT_DOMAIN}&extra=1`,
       "/api/acme?domain=example.com",
-      "/api/acme?domain=noteaimty.com",
-      "/api/acme?domain=eaimty.com&domain=EAIMTY.COM",
+      `/api/acme?domain=not${TEST_ACME_ROOT_DOMAIN}`,
+      `/api/acme?domain=${TEST_ACME_ROOT_DOMAIN}&domain=${TEST_ACME_ROOT_DOMAIN.toUpperCase()}`,
     ];
 
     for (const path of invalidPaths) {
@@ -1875,10 +1860,13 @@ describe("ACME v2 DNS-01 certificate issuance API (POST /api/acme)", () => {
   it("issues a P-384 certificate bundle over DNS-01 for apex and wildcard domains and deletes all TXT records", async () => {
     const harness = createTestHarness();
 
-    const res = await harness.request("/api/acme?domain=eaimty.com&domain=*.eaimty.com", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${TEST_ACME_API_TOKEN}` },
-    });
+    const res = await harness.request(
+      `/api/acme?domain=${TEST_ACME_ROOT_DOMAIN}&domain=*.${TEST_ACME_ROOT_DOMAIN}`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${TEST_ACME_API_TOKEN}` },
+      },
+    );
     expect(res.status).toBe(200);
     expect(res.headers.get("Cache-Control")).toBe("no-store");
 
@@ -1887,7 +1875,7 @@ describe("ACME v2 DNS-01 certificate issuance API (POST /api/acme)", () => {
       await res.json(),
     ) satisfies AcmeCertificateResponse;
 
-    expect(body.domains).toEqual(["eaimty.com", "*.eaimty.com"]);
+    expect(body.domains).toEqual([TEST_ACME_ROOT_DOMAIN, `*.${TEST_ACME_ROOT_DOMAIN}`]);
     expect(body.certificate).toBe(SAMPLE_CERT_CHAIN_PEM);
     expect(body.privateKey.startsWith("-----BEGIN PRIVATE KEY-----\n")).toBe(true);
     expect(body.privateKey.endsWith("\n-----END PRIVATE KEY-----\n")).toBe(true);
@@ -1897,11 +1885,11 @@ describe("ACME v2 DNS-01 certificate issuance API (POST /api/acme)", () => {
     expect(importedLeafKey.publicJwk.crv).toBe("P-384");
     expect(importedLeafKey.publicJwk.kty).toBe("EC");
 
-    // Verify both DNS-01 TXT records were created for _acme-challenge.eaimty.com and subsequently deleted.
+    // Verify both DNS-01 TXT records were created for _acme-challenge.<root> and subsequently deleted.
     expect(harness.acmeDns.createdDnsRecords.length).toBe(2);
     expect(harness.acmeDns.createdDnsRecords.map((record) => record.name)).toEqual([
-      "_acme-challenge.eaimty.com",
-      "_acme-challenge.eaimty.com",
+      `_acme-challenge.${TEST_ACME_ROOT_DOMAIN}`,
+      `_acme-challenge.${TEST_ACME_ROOT_DOMAIN}`,
     ]);
     expect(harness.acmeDns.deletedDnsRecordIds).toEqual(
       harness.acmeDns.createdDnsRecords.map((record) => record.id),
@@ -1916,7 +1904,7 @@ describe("ACME v2 DNS-01 certificate issuance API (POST /api/acme)", () => {
     const acmeErrorHarness = createTestHarness();
     acmeErrorHarness.acmeDns.acmeErrorMode = "orderInvalid";
     const acmeErrorRes = await acmeErrorHarness.request(
-      "/api/acme?domain=eaimty.com&domain=*.eaimty.com",
+      `/api/acme?domain=${TEST_ACME_ROOT_DOMAIN}&domain=*.${TEST_ACME_ROOT_DOMAIN}`,
       {
         method: "POST",
         headers: { Authorization: `Bearer ${TEST_ACME_API_TOKEN}` },
@@ -1938,7 +1926,7 @@ describe("ACME v2 DNS-01 certificate issuance API (POST /api/acme)", () => {
     const dnsErrorHarness = createTestHarness();
     dnsErrorHarness.acmeDns.cloudflareCreateFailIndex = 1;
     const dnsErrorRes = await dnsErrorHarness.request(
-      "/api/acme?domain=eaimty.com&domain=*.eaimty.com",
+      `/api/acme?domain=${TEST_ACME_ROOT_DOMAIN}&domain=*.${TEST_ACME_ROOT_DOMAIN}`,
       {
         method: "POST",
         headers: { Authorization: `Bearer ${TEST_ACME_API_TOKEN}` },

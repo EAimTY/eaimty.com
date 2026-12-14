@@ -1,9 +1,9 @@
 import { createMemo, Loading, Show } from "solid-js";
-import { SITE_TITLE } from "../../shared/site.ts";
 import { pageQuery } from "../api.ts";
 import { DocumentTitle } from "../components/DocumentTitle.tsx";
 import { LoadingIndicator } from "../components/LoadingIndicator.tsx";
 import { MarkdownView } from "../components/MarkdownView.tsx";
+import { getSiteTitle } from "../site.ts";
 import { NotFoundPage } from "./NotFoundPage.tsx";
 
 export interface PageViewProps {
@@ -18,7 +18,7 @@ export function PageView(props: PageViewProps) {
       <Show fallback={<NotFoundPage />} when={page()}>
         {(entry) => (
           <>
-            <DocumentTitle title={`${entry().title} - ${SITE_TITLE}`} />
+            <DocumentTitle title={`${entry().title} - ${getSiteTitle()}`} />
             <article class="space-y-6">
               <header class="border-b border-border-strong pb-4">
                 <h1 class="font-mono text-xl font-bold leading-snug tracking-tight text-ink-bright sm:text-2xl">

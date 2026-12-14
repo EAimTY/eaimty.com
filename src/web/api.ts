@@ -1,5 +1,5 @@
 /**
- * Typed Hono RPC browser client and API readers/mutations for the EAimTY blog Worker endpoints.
+ * Typed Hono RPC browser client and API readers/mutations for the blog Worker endpoints.
  *
  * # Trust Boundary
  * - The frontend (`src/web/`) and Worker (`src/worker/`) build atomically from this repository and share `AppType`.

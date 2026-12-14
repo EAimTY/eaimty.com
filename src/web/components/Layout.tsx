@@ -11,8 +11,9 @@
 import { useLocation } from "@solidjs/router";
 import type { JSX } from "@solidjs/web";
 import { createEffect, createMemo, Errored, For, Loading } from "solid-js";
-import { pagePath, RSS_PATH, SITE_TITLE } from "../../shared/site.ts";
+import { pagePath, RSS_PATH } from "../../shared/site.ts";
 import { pagesQuery } from "../api.ts";
+import { getSiteTitle } from "../site.ts";
 import { DocumentTitle, RouteAnnouncer } from "./DocumentTitle.tsx";
 import { LoadingIndicator } from "./LoadingIndicator.tsx";
 
@@ -50,6 +51,7 @@ function HeaderNavigation() {
 }
 
 export function Layout(props: LayoutProps) {
+  const siteTitle = getSiteTitle();
   const location = useLocation();
   let mainElement: HTMLElement | undefined;
 
@@ -87,12 +89,11 @@ export function Layout(props: LayoutProps) {
           <a
             class="group -mx-1 inline-flex min-h-9 items-center px-1 font-mono text-lg font-bold tracking-tight text-ink-bright no-underline hover:bg-ink-bright hover:text-bg sm:text-xl"
             href="/"
-            lang="en"
           >
             <span aria-hidden="true" class="mr-1.5 text-ink-muted group-hover:text-bg">
               $
             </span>
-            {SITE_TITLE}
+            {siteTitle}
           </a>
           <nav
             aria-label="Primary navigation"
@@ -129,7 +130,7 @@ export function Layout(props: LayoutProps) {
         <Errored
           fallback={(err, reset) => (
             <>
-              <DocumentTitle title={`Error - ${SITE_TITLE}`} />
+              <DocumentTitle title={`Error - ${siteTitle}`} />
               <section class="terminal-alert p-5 space-y-4" lang="en" role="alert">
                 <div class="space-y-1.5">
                   <h1 class="font-mono text-base font-bold text-danger">

@@ -40,9 +40,6 @@ export {
   RESERVED_PAGE_SLUGS,
   RSS_MAX_ITEMS,
   RSS_PATH,
-  SITE_DESCRIPTION,
-  SITE_ORIGIN,
-  SITE_TITLE,
   yearPath,
 } from "./site.ts";
 export type {

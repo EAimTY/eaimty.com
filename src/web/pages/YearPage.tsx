@@ -1,9 +1,9 @@
 import { createMemo, Loading, Show } from "solid-js";
-import { SITE_TITLE } from "../../shared/site.ts";
 import { postsByYearQuery } from "../api.ts";
 import { DocumentTitle } from "../components/DocumentTitle.tsx";
 import { LoadingIndicator } from "../components/LoadingIndicator.tsx";
 import { PostList } from "../components/PostList.tsx";
+import { getSiteTitle } from "../site.ts";
 import { NotFoundPage } from "./NotFoundPage.tsx";
 
 export interface YearPageProps {
@@ -18,7 +18,7 @@ export function YearPage(props: YearPageProps) {
       <Show fallback={<NotFoundPage />} when={posts()}>
         {(entries) => (
           <>
-            <DocumentTitle title={`Posts in ${props.year} - ${SITE_TITLE}`} />
+            <DocumentTitle title={`Posts in ${props.year} - ${getSiteTitle()}`} />
             <section class="space-y-5">
               <div class="flex flex-wrap items-center justify-between gap-3">
                 <h1

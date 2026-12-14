@@ -10,15 +10,16 @@
  * - Same-origin SPA routes, non-reserved prefix siblings (`/api-docs`,
  *   `/rss.xml/extra`), fragment links, and `mailto:` links have `rel` removed.
  * - Relative links resolve accurately against `window.location.href` when
- *   present and against `SITE_ORIGIN` otherwise.
+ *   present and against a neutral non-browser origin otherwise.
  * - Security invariants: disallowed URI schemes (`javascript:`, `data:`),
  *   untrusted CSS classes, image referrer/lazy attributes, and non-checkbox
  *   `<input>` removal.
  */
 
 import { afterEach, describe, expect, it } from "vitest";
-import { SITE_ORIGIN } from "../shared/site.ts";
 import { type SanitizableElement, sanitizeElementAttributes } from "./markdown.ts";
+
+const TEST_SITE_ORIGIN = "https://blog.example.com";
 
 interface FakeElement extends SanitizableElement {
   isRemoved: boolean;
@@ -82,17 +83,19 @@ afterEach(() => {
 
 describe("sanitizeElementAttributes link rel policy", () => {
   it('sets rel="external" on same-origin non-SPA Worker endpoint links', () => {
+    stubWindowLocation(`${TEST_SITE_ORIGIN}/2025/hello-workers`);
+
     const nonSpaLinks = [
-      `${SITE_ORIGIN}/rss.xml`,
-      `${SITE_ORIGIN}/rss.xml?format=2#top`,
+      `${TEST_SITE_ORIGIN}/rss.xml`,
+      `${TEST_SITE_ORIGIN}/rss.xml?format=2#top`,
       "/rss.xml",
       "/api",
       "/api/",
       "/api/posts",
-      `${SITE_ORIGIN}/api/comments/auth/login?return_to=%2Fabout`,
+      `${TEST_SITE_ORIGIN}/api/comments/auth/login?return_to=%2Fabout`,
       "/.well-known",
       "/.well-known/security.txt",
-      `${SITE_ORIGIN}/.well-known/security.txt`,
+      `${TEST_SITE_ORIGIN}/.well-known/security.txt`,
       "/assets",
       "/assets/index-abc123.js",
     ];
@@ -105,11 +108,13 @@ describe("sanitizeElementAttributes link rel policy", () => {
   });
 
   it('sets rel="noopener noreferrer" on cross-origin HTTP(S) links, including remote /rss.xml', () => {
+    stubWindowLocation(`${TEST_SITE_ORIGIN}/2025/hello-workers`);
+
     const externalLinks = [
-      "https://example.com/rss.xml",
-      "https://github.com/EAimTY/eaimty.com",
-      "http://eaimty.com/rss.xml",
-      "https://www.eaimty.com/rss.xml",
+      "https://example.org/rss.xml",
+      "https://github.com/example/blog",
+      "http://blog.example.com/rss.xml",
+      "https://www.blog.example.com/rss.xml",
     ];
 
     for (const href of externalLinks) {
@@ -120,17 +125,19 @@ describe("sanitizeElementAttributes link rel policy", () => {
   });
 
   it("removes rel on same-origin SPA links, non-reserved sibling prefixes, fragments, and mailto links", () => {
+    stubWindowLocation(`${TEST_SITE_ORIGIN}/2025/hello-workers`);
+
     const spaAndNonHttpLinks = [
       "/",
       "/about",
       "/2025",
       "/2025/hello-workers",
-      `${SITE_ORIGIN}/2025/hello-workers`,
+      `${TEST_SITE_ORIGIN}/2025/hello-workers`,
       "/api-docs",
       "/assets-guide",
       "/rss.xml/extra",
       "#comments",
-      "mailto:test@eaimty.com",
+      "mailto:test@example.com",
     ];
 
     for (const href of spaAndNonHttpLinks) {
@@ -140,8 +147,8 @@ describe("sanitizeElementAttributes link rel policy", () => {
     }
   });
 
-  it("resolves relative links against window.location.href and preserves SITE_ORIGIN non-SPA links in dev", () => {
-    stubWindowLocation(`${SITE_ORIGIN}/2025/post-53`);
+  it("resolves relative links against window.location.href and treats other origins as external across deployments", () => {
+    stubWindowLocation(`${TEST_SITE_ORIGIN}/2025/post-53`);
 
     const parentRss = createFakeElement("a", { href: "../rss.xml" });
     sanitizeElementAttributes(parentRss);
@@ -157,9 +164,23 @@ describe("sanitizeElementAttributes link rel policy", () => {
     sanitizeElementAttributes(devRelativeRss);
     expect(devRelativeRss.getAttribute("rel")).toBe("external");
 
-    const canonicalRssFromDev = createFakeElement("a", { href: `${SITE_ORIGIN}/rss.xml` });
-    sanitizeElementAttributes(canonicalRssFromDev);
-    expect(canonicalRssFromDev.getAttribute("rel")).toBe("external");
+    const remoteRssFromDev = createFakeElement("a", { href: `${TEST_SITE_ORIGIN}/rss.xml` });
+    sanitizeElementAttributes(remoteRssFromDev);
+    expect(remoteRssFromDev.getAttribute("rel")).toBe("noopener noreferrer");
+  });
+
+  it("handles relative and absolute links safely when window is unavailable", () => {
+    const relativeRss = createFakeElement("a", { href: "/rss.xml" });
+    sanitizeElementAttributes(relativeRss);
+    expect(relativeRss.getAttribute("rel")).toBe("external");
+
+    const relativePost = createFakeElement("a", { href: "/2025/hello-workers", rel: "external" });
+    sanitizeElementAttributes(relativePost);
+    expect(relativePost.getAttribute("rel")).toBeNull();
+
+    const absoluteUrl = createFakeElement("a", { href: `${TEST_SITE_ORIGIN}/rss.xml` });
+    sanitizeElementAttributes(absoluteUrl);
+    expect(absoluteUrl.getAttribute("rel")).toBe("noopener noreferrer");
   });
 
   it("strips disallowed URI schemes and enforces class, img, and checkbox invariants", () => {

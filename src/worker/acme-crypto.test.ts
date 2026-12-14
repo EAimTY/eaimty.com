@@ -3,10 +3,10 @@
  *
  * # Coverage
  * - Base64url encoding (`encodeBase64Url`, `encodeUtf8Base64Url`) across empty, RFC 4648 boundary, UTF-8, and multi-chunk (>64 KiB) inputs.
- * - `importAcmeAccountKey`: valid P-384 PKCS#8 PEM import (LF and CRLF), RFC 7638 JWK thumbprint verification, non-extractable key enforcement, and strict rejection of empty, malformed, multi-block, SEC1, invalid/non-canonical base64, public-key, and P-256 PEM inputs without leaking private key material in error messages.
+ * - `importAcmeAccountKey`: valid P-384 PKCS#8 PEM import (LF and CRLF), RFC 7638 JWK thumbprint verification, non-extractable key enforcement, and rejection of malformed, multi-block, SEC1, invalid base64, public-key, and P-256 PEM inputs without leaking private key material in error messages.
  * - `signAcmeJws`: Flattened JWS generation in both `jwk` and `kid` header modes, JSON and `null` (POST-as-GET) payloads, and cryptographic `ES384` verification with `crypto.subtle.verify`.
  * - `computeDns01TxtValue`: RFC 8555 §8.4 DNS-01 TXT value derivation verified against a known SHA-256 vector and independent computation.
- * - `generateP384CsrAndPrivateKeyPem`: strict ASN.1 DER parsing and cryptographic verification for single-domain, apex+wildcard, and 25-domain (>500-byte, 2-byte `0x82` DER length) CSRs, canonical DER positive integer encoding for ECDSA `(r, s)`, SPKI-to-private-key PEM key match, and rejection of empty or non-ASCII domain lists.
+ * - `generateP384CsrAndPrivateKeyPem`: strict ASN.1 DER parsing and cryptographic verification for single-domain, apex+wildcard, and 25-domain (>500-byte, 2-byte `0x82` DER length) CSRs, canonical DER positive integer encoding for ECDSA `(r, s)`, and SPKI-to-private-key PEM key match.
  */
 
 import { describe, expect, it, vi } from "vitest";
@@ -541,11 +541,6 @@ describe("importAcmeAccountKey", () => {
         sensitiveSnippet: "",
       },
       {
-        label: "blank line inside PEM body",
-        input: `-----BEGIN PRIVATE KEY-----\n${encodeStandardBase64ForTest(p384Fixture.pkcs8Der)}\n\n-----END PRIVATE KEY-----\n`,
-        sensitiveSnippet: p384BodyMarker,
-      },
-      {
         label: "SEC1 EC PRIVATE KEY header",
         input: formatPemBlockForTest("EC PRIVATE KEY", p384Fixture.pkcs8Der),
         sensitiveSnippet: p384BodyMarker,
@@ -619,7 +614,10 @@ describe("signAcmeJws", () => {
         target: { kind: "jwk", jwk: accountKey.publicJwk },
         nonce: "nonce-new-account-001",
         url: "https://acme-v02.api.letsencrypt.org/acme/new-acct",
-        payload: JSON.stringify({ termsOfServiceAgreed: true, contact: ["mailto:ops@eaimty.com"] }),
+        payload: JSON.stringify({
+          termsOfServiceAgreed: true,
+          contact: ["mailto:ops@example.com"],
+        }),
       },
       {
         label: "kid target with JSON payload",
@@ -628,8 +626,8 @@ describe("signAcmeJws", () => {
         url: "https://acme-v02.api.letsencrypt.org/acme/new-order",
         payload: JSON.stringify({
           identifiers: [
-            { type: "dns", value: "eaimty.com" },
-            { type: "dns", value: "*.eaimty.com" },
+            { type: "dns", value: "example.com" },
+            { type: "dns", value: "*.example.com" },
           ],
         }),
       },
@@ -739,29 +737,14 @@ describe("computeDns01TxtValue", () => {
 });
 
 describe("generateP384CsrAndPrivateKeyPem", () => {
-  it("rejects empty domain lists and empty or non-ASCII domain entries", async () => {
-    await expect(generateP384CsrAndPrivateKeyPem([])).rejects.toThrow(
-      "CSR generation requires at least one domain name",
-    );
-    await expect(generateP384CsrAndPrivateKeyPem([""])).rejects.toThrow(
-      "CSR domain name must not be empty",
-    );
-    await expect(generateP384CsrAndPrivateKeyPem(["eaimty.com", "bad domain.com"])).rejects.toThrow(
-      "CSR domain name must contain only printable ASCII characters",
-    );
-    await expect(generateP384CsrAndPrivateKeyPem(["café.eaimty.com"])).rejects.toThrow(
-      "CSR domain name must contain only printable ASCII characters",
-    );
-  });
-
   it("generates a valid DER CSR and matching PKCS#8 private key PEM for a single domain", async () => {
-    const domains = ["eaimty.com"];
+    const domains = ["example.com"];
     const bundle = await generateP384CsrAndPrivateKeyPem(domains);
     await assertValidP384CsrBundle(bundle, domains);
   });
 
   it("generates a valid DER CSR preserving exact SAN order for apex and wildcard domains", async () => {
-    const domains = ["eaimty.com", "*.eaimty.com"];
+    const domains = ["example.com", "*.example.com"];
     const bundle = await generateP384CsrAndPrivateKeyPem(domains);
     await assertValidP384CsrBundle(bundle, domains);
   });
@@ -769,7 +752,7 @@ describe("generateP384CsrAndPrivateKeyPem", () => {
   it("handles large SAN lists (>500 bytes) with canonical 2-byte 0x82 DER lengths", async () => {
     const domains = Array.from(
       { length: 25 },
-      (_, index) => `subdomain-${String(index + 1).padStart(2, "0")}.eaimty.com`,
+      (_, index) => `subdomain-${String(index + 1).padStart(2, "0")}.example.com`,
     );
     const bundle = await generateP384CsrAndPrivateKeyPem(domains);
     const result = await assertValidP384CsrBundle(bundle, domains);
@@ -784,8 +767,8 @@ describe("generateP384CsrAndPrivateKeyPem", () => {
     let hasObservedUnpadded = false;
 
     for (let attempt = 0; attempt < 20; attempt += 1) {
-      const bundle = await generateP384CsrAndPrivateKeyPem(["eaimty.com"]);
-      const result = await assertValidP384CsrBundle(bundle, ["eaimty.com"]);
+      const bundle = await generateP384CsrAndPrivateKeyPem(["example.com"]);
+      const result = await assertValidP384CsrBundle(bundle, ["example.com"]);
       hasObservedPadded = hasObservedPadded || result.hasSignPaddedInteger;
       hasObservedUnpadded = hasObservedUnpadded || result.hasUnpaddedInteger;
       if (hasObservedPadded && hasObservedUnpadded) {
@@ -832,7 +815,7 @@ describe("generateP384CsrAndPrivateKeyPem", () => {
 
     let bundle: { readonly csrDerBase64Url: string; readonly privateKeyPem: string };
     try {
-      bundle = await generateP384CsrAndPrivateKeyPem(["eaimty.com"]);
+      bundle = await generateP384CsrAndPrivateKeyPem(["example.com"]);
       expect(signSpy).toHaveBeenCalledTimes(1);
     } finally {
       signSpy.mockRestore();

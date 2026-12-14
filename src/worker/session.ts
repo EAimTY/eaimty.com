@@ -2,7 +2,7 @@
  * AES-256-GCM encrypted cookie management, OAuth state tokens, constant-time token comparison, and safe relative redirect validation for blog comments.
  *
  * # Cryptographic & Wire Format Invariants
- * - Encryption derives a 256-bit AES-GCM `CryptoKey` from `sessionSecret` using HKDF-SHA-256 with fixed domain-separation info `"eaimty.com:comment-session:v1"`, failing fast if `sessionSecret` is shorter than 32 characters.
+ * - Encryption derives a 256-bit AES-GCM `CryptoKey` from `sessionSecret` using HKDF-SHA-256 with fixed domain-separation info `"blog:comment-session:v1"`.
  * - Every encrypted cookie uses a fresh 12-byte cryptographically random IV and encodes `versionByte (0x01) || iv (12 bytes) || ciphertext+tag` as unpadded base64url.
  * - Session cookies (`comment_session`, 30-day lifetime) and OAuth state cookies (`comment_oauth_state`, 10-minute lifetime) are cryptographically separated at the AEAD additional-authenticated-data layer (`SESSION_AAD` vs `OAUTH_STATE_AAD`) so an OAuth state cookie can never decrypt as a session cookie or vice versa.
  * - Decryption enforces pre-AEAD untrusted-input guards (token length cap, base64url decoding, minimum byte length, version byte `0x01`), verifies the 128-bit AES-GCM authentication tag, and checks runtime expiration (`expiresAt <= nowMs`), returning `null` on any failure without exposing cryptographic error details.
@@ -22,7 +22,6 @@ export const OAUTH_STATE_COOKIE_NAME = "comment_oauth_state";
 export const SESSION_MAX_AGE_SECONDS = 30 * 24 * 60 * 60;
 export const OAUTH_STATE_MAX_AGE_SECONDS = 10 * 60;
 
-const MIN_SESSION_SECRET_LENGTH = 32;
 const TOKEN_FORMAT_VERSION = 0x01;
 const IV_BYTE_LENGTH = 12;
 const AES_GCM_TAG_BITS = 128;
@@ -37,10 +36,10 @@ const BASE64URL_PATTERN = /^[A-Za-z0-9_-]+$/;
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-const HKDF_INFO = textEncoder.encode("eaimty.com:comment-session:v1");
-const HKDF_SALT = textEncoder.encode("eaimty.com:comment-session-salt:v1");
-const SESSION_AAD = textEncoder.encode("eaimty.com:cookie:session:v1");
-const OAUTH_STATE_AAD = textEncoder.encode("eaimty.com:cookie:oauth_state:v1");
+const HKDF_INFO = textEncoder.encode("blog:comment-session:v1");
+const HKDF_SALT = textEncoder.encode("blog:comment-session-salt:v1");
+const SESSION_AAD = textEncoder.encode("blog:cookie:session:v1");
+const OAUTH_STATE_AAD = textEncoder.encode("blog:cookie:oauth_state:v1");
 
 export type SessionCookiePayload = {
   readonly accessToken: string;
@@ -102,10 +101,6 @@ function decodeBase64Url(encoded: string): Uint8Array<ArrayBuffer> | null {
 }
 
 async function deriveSessionAesKey(sessionSecret: string): Promise<CryptoKey> {
-  if (sessionSecret.length < MIN_SESSION_SECRET_LENGTH) {
-    throw new Error("SESSION_SECRET must be at least 32 characters");
-  }
-
   const keyMaterial = await crypto.subtle.importKey(
     "raw",
     textEncoder.encode(sessionSecret),
@@ -307,7 +302,7 @@ export function buildClearCookieHeader(name: string): string {
 }
 
 export function readCookieValue(cookieHeader: string | undefined, name: string): string | null {
-  if (cookieHeader === undefined || cookieHeader.length === 0 || name.length === 0) {
+  if (cookieHeader === undefined || cookieHeader.length === 0) {
     return null;
   }
 
