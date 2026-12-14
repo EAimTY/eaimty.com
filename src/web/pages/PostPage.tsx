@@ -4,8 +4,8 @@ import { isValidSlug, isValidYear, postPath, SITE_TITLE, yearPath } from "../../
 import { postQuery } from "../api.ts";
 import { CommentsSection } from "../components/CommentsSection.tsx";
 import { DocumentTitle } from "../components/DocumentTitle.tsx";
+import { LoadingIndicator } from "../components/LoadingIndicator.tsx";
 import { MarkdownView } from "../components/MarkdownView.tsx";
-import { ArticleSkeleton } from "../components/Skeletons.tsx";
 import { NotFoundPage } from "./NotFoundPage.tsx";
 
 interface ValidatedPostParams {
@@ -17,22 +17,31 @@ function PostDetailView(props: ValidatedPostParams) {
   const post = createMemo(() => postQuery(props.year, props.slug));
 
   return (
-    <Loading fallback={<ArticleSkeleton />} on={[props.year, props.slug]}>
+    <Loading
+      fallback={<LoadingIndicator isInline={false} message="Loading..." />}
+      on={[props.year, props.slug]}
+    >
       <Show fallback={<NotFoundPage />} when={post()}>
         {(entry) => (
           <>
             <DocumentTitle title={`${entry().title} - ${SITE_TITLE}`} />
             <article class="space-y-6">
-              <header class="border-b border-border pb-4 space-y-2">
-                <h1 class="text-2xl font-bold leading-snug tracking-tight text-ink-bright sm:text-[1.75rem]">
+              <header class="border-b border-border-strong pb-4 space-y-2.5">
+                <h1 class="font-mono text-xl font-bold leading-snug tracking-tight text-ink-bright sm:text-2xl">
                   {entry().title}
                 </h1>
-                <p class="font-mono text-sm italic tabular-nums text-ink-muted">
-                  <time datetime={entry().date}>
-                    <a class="text-ink-muted hover:text-ink-bright" href={yearPath(entry().year)}>
+                <p class="font-mono text-sm tabular-nums text-ink-muted">
+                  <time class="inline-flex items-baseline" datetime={entry().date}>
+                    <a
+                      aria-label={`Posts in ${entry().year}`}
+                      class="inline-flex min-h-7 items-center underline decoration-border-strong decoration-dotted underline-offset-4 hover:bg-ink-bright hover:text-bg hover:no-underline"
+                      href={yearPath(entry().year)}
+                      lang="en"
+                    >
                       {entry().year}
                     </a>
-                    <span>{entry().date.slice(4)}</span>
+                    <span aria-hidden="true">{entry().date.slice(4)}</span>
+                    <span class="sr-only" lang="en">{`, published ${entry().date}`}</span>
                   </time>
                 </p>
               </header>
@@ -40,7 +49,7 @@ function PostDetailView(props: ValidatedPostParams) {
               <MarkdownView isComment={false} markdown={entry().body} />
             </article>
 
-            <hr class="my-10 border-0 border-t border-border" />
+            <hr class="my-10 border-0 border-t border-dashed border-border-strong" />
 
             <CommentsSection
               issueNumber={entry().issueNumber}

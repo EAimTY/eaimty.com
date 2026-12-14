@@ -1,5 +1,6 @@
 /**
- * Post comment thread and GitHub App OAuth comment composer.
+ * Post comment thread and GitHub App OAuth comment composer in retro-terminal /
+ * BBS log style.
  *
  * # Data & Reactivity Contracts
  * - Loads `GET /api/comments/:issueNumber` and `GET /api/comments/auth/me` in
@@ -9,8 +10,9 @@
  *   `<For each={...} keyed={(item) => item.id}>`, with DOMPurify-sanitized
  *   Markdown bodies (`isComment: true`) and referrer-stripped lazy avatars.
  * - Uses SolidJS v2 writable derived signals tied to `props.issueNumber` so
- *   composer draft, tab mode, error banners, and optimistic additions reset
- *   automatically when navigating between posts without imperative effects.
+ *   composer draft, tab mode, error banners, optimistic additions, and polite
+ *   status announcements reset automatically when navigating between posts
+ *   without imperative effects.
  * - Login uses a standard anchor with `rel="external"` so `@solidjs/router` v2
  *   skips SPA click interception and preloading, initiating a real full-page
  *   HTTP navigation to `/api/comments/auth/login`.
@@ -18,9 +20,38 @@
  *   by `id`) and triggers `refresh(fetchedComments)` in the background; `401`
  *   responses surface an inline error and call `refresh(auth)` to flip cleanly
  *   back to the unauthenticated login flow.
+ *
+ * # Accessibility Contracts
+ * - Composer editor mode implements the WAI-ARIA Tabs pattern (`role="tablist"`,
+ *   `role="tab"`, `aria-selected`, `aria-controls`, roving `tabindex`, and
+ *   `role="tabpanel"` linked via `aria-labelledby`), supporting `ArrowLeft`,
+ *   `ArrowRight`, `Home`, and `End` with immediate tab activation and focus
+ *   transfer. Both tabpanels remain mounted in the DOM and toggle visibility
+ *   via `hidden` so `aria-controls` IDREFs never dangle and textarea edit
+ *   history, selection, and resize height survive mode switches, while preview
+ *   Markdown renders only when visible.
+ * - Inline action errors are discriminated by `kind` (`"submit" | "logout"`):
+ *   both surface in the `role="alert"` banner scoped to the active
+ *   `issueNumber`, while `#comment-textarea` sets `aria-invalid="true"` and
+ *   links `#comment-submit-error` in `aria-describedby` only for `"submit"`
+ *   errors.
+ * - A single `sr-only` polite live region (`role="status"`, `aria-live="polite"`,
+ *   `aria-atomic="true"`) announces comment-post and logout completions,
+ *   clearing and re-emitting via `requestAnimationFrame` (cleaned up on unmount
+ *   and scoped to the active `issueNumber`) so consecutive identical messages
+ *   are reliably detected by assistive technologies.
  */
 
-import { createMemo, createSignal, Errored, For, Loading, refresh, Show } from "solid-js";
+import {
+  createMemo,
+  createSignal,
+  Errored,
+  For,
+  Loading,
+  onCleanup,
+  refresh,
+  Show,
+} from "solid-js";
 import type { AuthMeResponse, AuthUser, CommentItem } from "../../shared/types.ts";
 import {
   buildCommentLoginUrl,
@@ -29,12 +60,17 @@ import {
   logoutComments,
   postComment,
 } from "../api.ts";
+import { LoadingIndicator } from "./LoadingIndicator.tsx";
 import { MarkdownView } from "./MarkdownView.tsx";
-import { CommentsSkeleton } from "./Skeletons.tsx";
 
 export interface CommentsSectionProps {
   readonly issueNumber: number;
   readonly returnPath: string;
+}
+
+interface CommentActionError {
+  readonly kind: "submit" | "logout";
+  readonly message: string;
 }
 
 const COOKIE_CONSENT_NOTICE =
@@ -55,33 +91,40 @@ function formatErrorMessage(error: unknown): string {
   return "Failed to load comments.";
 }
 
-function CommentCard(props: { readonly comment: CommentItem }) {
+interface CommentCardProps {
+  readonly comment: CommentItem;
+  readonly index: number;
+}
+
+function CommentCard(props: CommentCardProps) {
   return (
-    <li class="rounded-[3px] border border-border bg-surface p-4">
-      <div class="mb-3 flex items-center gap-3 border-b border-border pb-2.5">
-        <img
-          alt={`${props.comment.user.login}'s avatar`}
-          class="h-8 w-8 shrink-0 rounded-[2px] border border-border-strong bg-bg object-cover"
-          decoding="async"
-          height="32"
-          loading="lazy"
-          referrerpolicy="no-referrer"
-          src={props.comment.user.avatarUrl}
-          width="32"
-        />
-        <div class="min-w-0 flex-1">
-          <div class="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
+    <li class="border border-border-strong bg-surface">
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-bg px-3.5 py-2 font-mono text-xs">
+        <div class="flex min-w-0 items-center gap-2.5">
+          <span class="shrink-0 tabular-nums text-ink-muted">#{props.index + 1}</span>
+          <img
+            alt=""
+            class="h-6 w-6 shrink-0 border border-border-strong bg-bg object-cover"
+            decoding="async"
+            height="24"
+            loading="lazy"
+            referrerpolicy="no-referrer"
+            src={props.comment.user.avatarUrl}
+            width="24"
+          />
+          <span class="flex min-w-0 items-center">
+            <span aria-hidden="true" class="shrink-0 text-ink-muted">
+              @
+            </span>
             <Show
               fallback={
-                <span class="truncate font-semibold text-ink-bright">
-                  {props.comment.user.login}
-                </span>
+                <span class="truncate font-bold text-ink-bright">{props.comment.user.login}</span>
               }
               when={props.comment.user.htmlUrl}
             >
               {(htmlUrl) => (
                 <a
-                  class="truncate font-semibold text-ink-bright hover:underline"
+                  class="truncate py-0.5 font-bold leading-normal text-ink-bright underline decoration-border-strong decoration-dotted underline-offset-4 hover:bg-ink-bright hover:text-bg hover:no-underline"
                   href={htmlUrl()}
                   rel="noopener noreferrer"
                 >
@@ -89,16 +132,15 @@ function CommentCard(props: { readonly comment: CommentItem }) {
                 </a>
               )}
             </Show>
-            <time
-              class="shrink-0 font-mono text-xs tabular-nums text-ink-muted"
-              datetime={props.comment.createdAt}
-            >
-              {formatCommentTimestamp(props.comment.createdAt)}
-            </time>
-          </div>
+          </span>
         </div>
+        <time class="shrink-0 tabular-nums text-ink-muted" datetime={props.comment.createdAt}>
+          {formatCommentTimestamp(props.comment.createdAt)}
+        </time>
       </div>
-      <MarkdownView isComment={true} markdown={props.comment.body} />
+      <div class="px-3.5 py-3">
+        <MarkdownView isComment={true} markdown={props.comment.body} />
+      </div>
     </li>
   );
 }
@@ -108,31 +150,36 @@ function CommentsThread(props: { readonly comments: readonly CommentItem[] | nul
 
   return (
     <div class="space-y-4">
-      <div class="flex items-baseline justify-between gap-3">
-        <h2 class="text-lg font-bold tracking-tight text-ink-bright">
-          Comments
-          <Show when={commentCount() > 0}>
-            <span class="ml-2 font-mono text-sm font-normal text-ink-muted">
-              ({commentCount()})
-            </span>
-          </Show>
-        </h2>
-      </div>
+      <h2 class="font-mono text-base font-bold tracking-tight text-ink-bright sm:text-lg" lang="en">
+        <span aria-hidden="true" class="mr-2 font-normal text-ink-muted">
+          #
+        </span>
+        Comments
+        <Show when={commentCount() > 0}>
+          <span class="ml-2 text-sm font-normal text-ink-muted">({commentCount()})</span>
+        </Show>
+      </h2>
 
       <Show
         fallback={
-          <p class="text-sm text-ink-muted">Comments are currently unavailable for this post.</p>
+          <p class="font-mono text-sm text-ink-muted" lang="en">
+            Comments are currently unavailable for this post.
+          </p>
         }
         when={props.comments}
       >
         {(items) => (
           <Show
-            fallback={<p class="text-sm italic text-ink-muted">No comment yet</p>}
+            fallback={
+              <p class="font-mono text-sm text-ink-muted" lang="en">
+                No comments yet.
+              </p>
+            }
             when={items().length > 0}
           >
             <ol class="space-y-4">
               <For each={items()} keyed={(item) => item.id}>
-                {(comment) => <CommentCard comment={comment()} />}
+                {(comment, index) => <CommentCard comment={comment()} index={index()} />}
               </For>
             </ol>
           </Show>
@@ -148,6 +195,7 @@ interface AuthenticatedComposerProps {
   readonly isPreview: boolean;
   readonly isSubmitting: boolean;
   readonly isLoggingOut: boolean;
+  readonly hasSubmitError: boolean;
   readonly onDraftInput: (value: string) => void;
   readonly onSetPreview: (shouldPreview: boolean) => void;
   readonly onSubmit: () => Promise<void>;
@@ -155,7 +203,15 @@ interface AuthenticatedComposerProps {
 }
 
 function AuthenticatedComposer(props: AuthenticatedComposerProps) {
+  let writeTabButton: HTMLButtonElement | undefined;
+  let previewTabButton: HTMLButtonElement | undefined;
+
   const canSubmit = createMemo(() => !props.isSubmitting && props.draft.trim().length > 0);
+  const describedBy = createMemo(() =>
+    props.hasSubmitError
+      ? "comment-guidelines comment-shortcut-hint comment-submit-error"
+      : "comment-guidelines comment-shortcut-hint",
+  );
 
   const handleFormSubmit = (event: SubmitEvent) => {
     event.preventDefault();
@@ -171,114 +227,190 @@ function AuthenticatedComposer(props: AuthenticatedComposerProps) {
     }
   };
 
+  const handleTabKeyDown = (event: KeyboardEvent) => {
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      event.preventDefault();
+      const shouldShowPreview = !props.isPreview;
+      props.onSetPreview(shouldShowPreview);
+      if (shouldShowPreview) {
+        previewTabButton?.focus();
+      } else {
+        writeTabButton?.focus();
+      }
+      return;
+    }
+
+    if (event.key === "Home") {
+      event.preventDefault();
+      props.onSetPreview(false);
+      writeTabButton?.focus();
+      return;
+    }
+
+    if (event.key === "End") {
+      event.preventDefault();
+      props.onSetPreview(true);
+      previewTabButton?.focus();
+    }
+  };
+
   return (
     <form class="space-y-3" onSubmit={handleFormSubmit}>
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div class="flex min-w-0 items-center gap-2.5">
           <img
-            alt={`${props.user.login}'s avatar`}
-            class="h-7 w-7 shrink-0 rounded-[2px] border border-border-strong bg-bg object-cover"
+            alt=""
+            class="h-6 w-6 shrink-0 border border-border-strong bg-bg object-cover"
             decoding="async"
-            height="28"
+            height="24"
             loading="lazy"
             referrerpolicy="no-referrer"
             src={props.user.avatarUrl}
-            width="28"
+            width="24"
           />
-          <a
-            class="truncate text-sm font-semibold text-ink-bright hover:underline"
-            href={props.user.htmlUrl}
-            rel="noopener noreferrer"
-          >
-            {props.user.login}
-          </a>
+          <span class="flex min-w-0 items-center font-mono text-sm">
+            <span aria-hidden="true" class="shrink-0 text-ink-muted">
+              @
+            </span>
+            <a
+              class="truncate py-0.5 font-bold leading-normal text-ink-bright underline decoration-border-strong decoration-dotted underline-offset-4 hover:bg-ink-bright hover:text-bg hover:no-underline"
+              href={props.user.htmlUrl}
+              rel="noopener noreferrer"
+            >
+              {props.user.login}
+            </a>
+          </span>
         </div>
         <button
-          class="cursor-pointer rounded-[2px] border border-border-strong bg-bg px-2.5 py-1 font-mono text-xs text-ink-muted transition-colors hover:border-ink-bright hover:text-ink-bright disabled:cursor-not-allowed disabled:opacity-50"
+          class="terminal-button"
           disabled={props.isLoggingOut}
+          lang="en"
           onClick={() => void props.onLogout()}
           type="button"
         >
+          <span aria-hidden="true">[</span>
           {props.isLoggingOut ? "Logging out..." : "Logout"}
+          <span aria-hidden="true">]</span>
         </button>
       </div>
 
-      <p class="text-xs leading-relaxed text-ink-muted">{FRIENDLY_COMMENT_NOTICE}</p>
+      <p class="font-mono text-xs leading-relaxed text-ink-muted" id="comment-guidelines" lang="en">
+        {FRIENDLY_COMMENT_NOTICE}
+      </p>
 
-      <div class="overflow-hidden rounded-[3px] border border-border-strong bg-bg">
+      <div class="border border-border-strong bg-bg">
         <div
           aria-label="Comment editor mode"
-          class="flex items-center border-b border-border bg-surface"
+          class="flex items-stretch border-b border-border-strong bg-surface font-mono text-xs"
+          lang="en"
           role="tablist"
         >
           <button
+            aria-controls="comment-panel-write"
             aria-selected={!props.isPreview ? "true" : "false"}
             class={[
-              "cursor-pointer border-r border-border px-3.5 py-2 font-mono text-xs transition-colors",
+              "min-h-9 cursor-pointer border-r border-border-strong px-3.5",
               {
-                "bg-bg text-ink-bright font-semibold": !props.isPreview,
-                "text-ink-muted hover:text-ink": props.isPreview,
+                "bg-ink-bright font-bold text-bg": !props.isPreview,
+                "text-ink-muted hover:bg-surface-hover hover:text-ink-bright": props.isPreview,
               },
             ]}
+            id="comment-tab-write"
             onClick={() => props.onSetPreview(false)}
+            onKeyDown={handleTabKeyDown}
+            ref={(element) => {
+              writeTabButton = element;
+            }}
             role="tab"
+            tabindex={!props.isPreview ? 0 : -1}
             type="button"
           >
-            Write
+            <span aria-hidden="true">[</span>Write<span aria-hidden="true">]</span>
           </button>
           <button
+            aria-controls="comment-panel-preview"
             aria-selected={props.isPreview ? "true" : "false"}
             class={[
-              "cursor-pointer border-r border-border px-3.5 py-2 font-mono text-xs transition-colors",
+              "min-h-9 cursor-pointer border-r border-border-strong px-3.5",
               {
-                "bg-bg text-ink-bright font-semibold": props.isPreview,
-                "text-ink-muted hover:text-ink": !props.isPreview,
+                "bg-ink-bright font-bold text-bg": props.isPreview,
+                "text-ink-muted hover:bg-surface-hover hover:text-ink-bright": !props.isPreview,
               },
             ]}
+            id="comment-tab-preview"
             onClick={() => props.onSetPreview(true)}
+            onKeyDown={handleTabKeyDown}
+            ref={(element) => {
+              previewTabButton = element;
+            }}
             role="tab"
+            tabindex={props.isPreview ? 0 : -1}
             type="button"
           >
-            Preview
+            <span aria-hidden="true">[</span>Preview<span aria-hidden="true">]</span>
           </button>
         </div>
 
-        <Show
-          fallback={
-            <div class="min-h-32 px-3.5 py-3">
-              <Show
-                fallback={<p class="text-sm italic text-ink-muted">Nothing to preview</p>}
-                when={props.draft.trim().length > 0}
-              >
-                <MarkdownView isComment={true} markdown={props.draft} />
-              </Show>
-            </div>
-          }
-          when={!props.isPreview}
+        <div
+          aria-labelledby="comment-tab-write"
+          hidden={props.isPreview}
+          id="comment-panel-write"
+          role="tabpanel"
         >
+          <label class="sr-only" for="comment-textarea" lang="en">
+            Comment body (Markdown supported)
+          </label>
           <textarea
-            aria-label="Leave a comment"
-            class="block min-h-32 w-full resize-y bg-bg px-3.5 py-3 font-sans text-base text-ink placeholder:text-ink-muted/70 focus:outline-none disabled:opacity-60"
+            aria-describedby={describedBy()}
+            aria-invalid={props.hasSubmitError ? "true" : "false"}
+            class="block min-h-36 w-full resize-y bg-bg px-3.5 py-3 font-mono text-sm leading-relaxed text-ink placeholder:text-ink-muted focus-visible:outline-2 focus-visible:outline-ink-bright focus-visible:-outline-offset-2 disabled:cursor-not-allowed disabled:text-ink-muted"
             disabled={props.isSubmitting}
+            id="comment-textarea"
             onInput={(event) => props.onDraftInput(event.currentTarget.value)}
             onKeyDown={handleTextareaKeyDown}
-            placeholder="Leave a comment"
+            placeholder="Write a comment in Markdown..."
             rows={5}
             value={props.draft}
           />
-        </Show>
+        </div>
+
+        <div
+          aria-labelledby="comment-tab-preview"
+          class="min-h-36 px-3.5 py-3"
+          hidden={!props.isPreview}
+          id="comment-panel-preview"
+          role="tabpanel"
+          // biome-ignore lint/a11y/noNoninteractiveTabindex: WAI-ARIA APG Tabs pattern sets tabindex="0" on tabpanels whose preview content may have no focusable elements.
+          tabindex="0"
+        >
+          <Show when={props.isPreview}>
+            <Show
+              fallback={
+                <p class="font-mono text-sm text-ink-muted" lang="en">
+                  Nothing to preview.
+                </p>
+              }
+              when={props.draft.trim().length > 0}
+            >
+              <MarkdownView isComment={true} markdown={props.draft} />
+            </Show>
+          </Show>
+        </div>
       </div>
 
       <div class="flex flex-wrap items-center justify-between gap-3">
-        <span class="hidden font-mono text-xs text-ink-muted sm:inline">
+        <p class="font-mono text-xs text-ink-muted" id="comment-shortcut-hint" lang="en">
           Markdown supported · Ctrl/Cmd + Enter to post
-        </span>
+        </p>
         <button
-          class="ml-auto cursor-pointer rounded-[2px] border border-ink bg-surface px-4 py-1.5 font-mono text-xs font-semibold text-ink-bright transition-colors hover:border-ink-bright hover:bg-surface-hover disabled:cursor-not-allowed disabled:border-border disabled:text-ink-muted disabled:opacity-60"
+          class="terminal-button terminal-button-primary ml-auto"
           disabled={!canSubmit()}
+          lang="en"
           type="submit"
         >
+          <span aria-hidden="true">[</span>
           {props.isSubmitting ? "Posting..." : "Comment"}
+          <span aria-hidden="true">]</span>
         </button>
       </div>
     </form>
@@ -292,7 +424,7 @@ interface CommentActionAreaProps {
   readonly isPreview: boolean;
   readonly isSubmitting: boolean;
   readonly isLoggingOut: boolean;
-  readonly submitError: string | null;
+  readonly actionError: CommentActionError | null;
   readonly onDraftInput: (value: string) => void;
   readonly onSetPreview: (shouldPreview: boolean) => void;
   readonly onSubmit: () => Promise<void>;
@@ -303,31 +435,37 @@ function CommentActionArea(props: CommentActionAreaProps) {
   const authenticatedUser = createMemo(() => (props.auth.authenticated ? props.auth.user : null));
 
   return (
-    <div class="rounded-[3px] border border-border bg-surface p-4 space-y-4">
-      <h3 class="text-base font-bold tracking-tight text-ink-bright">Leave a comment</h3>
+    <div class="border border-border-strong bg-surface p-4 space-y-4">
+      <h3 class="font-mono text-base font-bold tracking-tight text-ink-bright" lang="en">
+        Leave a comment
+      </h3>
 
-      <Show when={props.submitError}>
-        {(errorText) => (
+      <Show when={props.actionError}>
+        {(error) => (
           <div
-            class="rounded-[2px] border border-danger/60 bg-danger/10 px-3 py-2 text-sm text-danger"
+            class="terminal-alert font-mono text-sm"
+            id="comment-submit-error"
+            lang="en"
             role="alert"
           >
-            {errorText()}
+            <span class="mr-2 font-bold">[ERROR]</span>
+            {error().message}
           </div>
         )}
       </Show>
 
       <Show
         fallback={
-          <div class="space-y-3">
-            <p class="text-xs leading-relaxed text-ink-muted">{COOKIE_CONSENT_NOTICE}</p>
+          <div class="space-y-3" lang="en">
+            <p class="font-mono text-xs leading-relaxed text-ink-muted">{COOKIE_CONSENT_NOTICE}</p>
             <div>
               <a
-                class="inline-flex items-center rounded-[2px] border border-border-strong bg-bg px-3.5 py-2 font-mono text-xs font-semibold text-ink-bright transition-colors hover:border-ink-bright hover:bg-surface-hover hover:no-underline"
+                class="terminal-button terminal-button-primary"
                 href={buildCommentLoginUrl(props.returnPath)}
                 rel="external"
               >
-                Login with GitHub
+                <span aria-hidden="true">[</span>Login with GitHub
+                <span aria-hidden="true">]</span>
               </a>
             </div>
           </div>
@@ -337,6 +475,7 @@ function CommentActionArea(props: CommentActionAreaProps) {
         {(user) => (
           <AuthenticatedComposer
             draft={props.draft}
+            hasSubmitError={props.actionError?.kind === "submit"}
             isLoggingOut={props.isLoggingOut}
             isPreview={props.isPreview}
             isSubmitting={props.isSubmitting}
@@ -364,7 +503,7 @@ export function CommentsSection(props: CommentsSectionProps) {
     void props.issueNumber;
     return false;
   });
-  const [submitError, setSubmitError] = createSignal<string | null>(() => {
+  const [actionError, setActionError] = createSignal<CommentActionError | null>(() => {
     void props.issueNumber;
     return null;
   });
@@ -372,8 +511,38 @@ export function CommentsSection(props: CommentsSectionProps) {
     void props.issueNumber;
     return [];
   });
+  const [statusMessage, setStatusMessage] = createSignal(() => {
+    void props.issueNumber;
+    return "";
+  });
   const [isSubmitting, setIsSubmitting] = createSignal(false);
   const [isLoggingOut, setIsLoggingOut] = createSignal(false);
+
+  let pendingStatusFrameId: number | null = null;
+
+  const cancelPendingStatusFrame = (): void => {
+    if (pendingStatusFrameId !== null) {
+      cancelAnimationFrame(pendingStatusFrameId);
+      pendingStatusFrameId = null;
+    }
+  };
+
+  onCleanup(cancelPendingStatusFrame);
+
+  const announceStatus = (message: string, targetIssueNumber: number): void => {
+    cancelPendingStatusFrame();
+    if (statusMessage() === message) {
+      setStatusMessage("");
+      pendingStatusFrameId = requestAnimationFrame(() => {
+        pendingStatusFrameId = null;
+        if (props.issueNumber === targetIssueNumber) {
+          setStatusMessage(message);
+        }
+      });
+      return;
+    }
+    setStatusMessage(message);
+  };
 
   const visibleComments = createMemo<readonly CommentItem[] | null>(() => {
     const serverComments = fetchedComments();
@@ -399,7 +568,7 @@ export function CommentsSection(props: CommentsSectionProps) {
     }
 
     setIsSubmitting(true);
-    setSubmitError(null);
+    setActionError(null);
     try {
       const result = await postComment(targetIssueNumber, trimmedBody);
       if (props.issueNumber !== targetIssueNumber) {
@@ -409,19 +578,20 @@ export function CommentsSection(props: CommentsSectionProps) {
       if (result.status === "created") {
         setDraft("");
         setIsPreview(false);
-        setSubmitError(null);
+        setActionError(null);
         setAppendedComments((previous) => [...previous, result.comment]);
+        announceStatus("Comment posted.", targetIssueNumber);
         void refresh(fetchedComments);
         return;
       }
 
       if (result.status === "unauthorized") {
-        setSubmitError(result.error);
+        setActionError({ kind: "submit", message: result.error });
         void refresh(auth);
         return;
       }
 
-      setSubmitError(`Failed to post comment: ${result.error}`);
+      setActionError({ kind: "submit", message: `Failed to post comment: ${result.error}` });
     } finally {
       setIsSubmitting(false);
     }
@@ -432,15 +602,21 @@ export function CommentsSection(props: CommentsSectionProps) {
       return;
     }
 
+    const targetIssueNumber = props.issueNumber;
     setIsLoggingOut(true);
-    setSubmitError(null);
+    setActionError(null);
     try {
       await logoutComments();
       await refresh(auth);
+      if (props.issueNumber === targetIssueNumber) {
+        announceStatus("Signed out.", targetIssueNumber);
+      }
     } catch (error: unknown) {
-      const message =
-        error instanceof Error && error.message.length > 0 ? error.message : "Unexpected error";
-      setSubmitError(`Failed to log out: ${message}`);
+      if (props.issueNumber === targetIssueNumber) {
+        const message =
+          error instanceof Error && error.message.length > 0 ? error.message : "Unexpected error";
+        setActionError({ kind: "logout", message: `Failed to log out: ${message}` });
+      }
     } finally {
       setIsLoggingOut(false);
     }
@@ -448,24 +624,31 @@ export function CommentsSection(props: CommentsSectionProps) {
 
   return (
     <section aria-label="Comments" class="space-y-6">
+      <p aria-atomic="true" aria-live="polite" class="sr-only" lang="en" role="status">
+        {statusMessage()}
+      </p>
       <Errored
         fallback={(err, reset) => (
-          <div class="rounded-[3px] border border-danger/60 bg-surface p-4 space-y-3" role="alert">
-            <p class="text-sm text-danger">{formatErrorMessage(err())}</p>
-            <button
-              class="cursor-pointer rounded-[2px] border border-border-strong bg-bg px-3 py-1 font-mono text-xs text-ink-bright transition-colors hover:border-ink-bright hover:bg-surface-hover"
-              onClick={reset}
-              type="button"
-            >
-              Retry loading comments
+          <div class="terminal-alert p-4 space-y-3 font-mono" lang="en" role="alert">
+            <p class="text-sm text-danger">
+              <span class="mr-2 font-bold">[ERROR]</span>
+              {formatErrorMessage(err())}
+            </p>
+            <button class="terminal-button" onClick={reset} type="button">
+              <span aria-hidden="true">[</span>Retry loading comments
+              <span aria-hidden="true">]</span>
             </button>
           </div>
         )}
       >
-        <Loading fallback={<CommentsSkeleton />} on={props.issueNumber}>
+        <Loading
+          fallback={<LoadingIndicator isInline={false} message="Loading comments..." />}
+          on={props.issueNumber}
+        >
           <div class="space-y-6">
             <CommentsThread comments={visibleComments()} />
             <CommentActionArea
+              actionError={actionError()}
               auth={auth()}
               draft={draft()}
               isLoggingOut={isLoggingOut()}
@@ -476,7 +659,6 @@ export function CommentsSection(props: CommentsSectionProps) {
               onSetPreview={setIsPreview}
               onSubmit={handleSubmit}
               returnPath={props.returnPath}
-              submitError={submitError()}
             />
           </div>
         </Loading>
